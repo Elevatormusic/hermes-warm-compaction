@@ -260,6 +260,24 @@ class WarmCompactionEngine(ContextEngine):
     def _key_stamp(self) -> str:
         return key_stamp(warm.api_key_text(self._wc_api_key))
 
+    def _coerce_threshold_tokens_cap(self, value: Any) -> int | None:
+        """Normalize a live threshold cap, write it into the settings, and clamp the trigger.
+
+        Hermes core calls this method at session start from the live-config apply path
+        (tui_gateway/session_compression.py). The rules match the built-in compressor: 0, None,
+        an invalid value, and a negative value mean "no cap". The engine reads only its own
+        setting, so the value also goes into the settings, and the trigger drops to the new cap.
+        """
+        try:
+            ivalue = int(value) if value is not None else 0
+        except (TypeError, ValueError):
+            ivalue = 0
+        cap = ivalue if ivalue > 0 else None
+        self._settings["threshold_tokens_cap"] = int(cap) if cap else 0
+        if cap and self.threshold_tokens > cap:
+            self.threshold_tokens = cap
+        return cap
+
     def update_model(self, model: str, context_length: int, base_url: str = "", api_key: Any = "",
                      provider: str = "", api_mode: str = "") -> None:
         super().update_model(model, context_length, base_url=base_url, api_key=api_key, provider=provider,

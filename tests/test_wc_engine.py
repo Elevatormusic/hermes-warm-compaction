@@ -193,6 +193,46 @@ class EngineTest(unittest.TestCase):
         clone.update_model(model=ROUTE[0], context_length=1_000_000, base_url=ROUTE[1], api_mode=ROUTE[2])
         self.assertEqual(clone.threshold_tokens, 256_000)
 
+    def test_live_cap_coercion_matches_the_built_in_compressor(self):
+        # Hermes core calls this method at session start (tui_gateway/session_compression.py:167).
+        # The rules are the rules of the built-in _coerce_max_tokens: a positive int, or None for "no cap".
+        engine = self.make(threshold=0.8, threshold_tokens_cap=0)
+        for value, expected in ((256_000, 256_000), (0, None), (None, None), ("garbage", None), (-1, None)):
+            with self.subTest(value=value):
+                self.assertEqual(engine._coerce_threshold_tokens_cap(value), expected)
+
+    def test_live_cap_reaches_the_settings_and_clamps_the_trigger(self):
+        # A coercion method alone is cosmetic: the engine reads only its own setting and trigger.
+        above = self.make(threshold=0.8, threshold_tokens_cap=0)
+        above.update_model(model=ROUTE[0], context_length=1_000_000, base_url=ROUTE[1], api_mode=ROUTE[2])
+        self.assertEqual(above.threshold_tokens, 800_000)
+        self.assertEqual(above._coerce_threshold_tokens_cap(256_000), 256_000)
+        self.assertEqual(above._settings["threshold_tokens_cap"], 256_000)
+        self.assertEqual(above.threshold_tokens, 256_000)
+        below = self.make(threshold=0.8, threshold_tokens_cap=0)
+        self.assertEqual(below.threshold_tokens, 160_000)
+        self.assertEqual(below._coerce_threshold_tokens_cap(256_000), 256_000)
+        self.assertEqual(below._settings["threshold_tokens_cap"], 256_000)
+        self.assertEqual(below.threshold_tokens, 160_000)
+
+    def test_live_compression_config_apply_completes(self):
+        # The regression test for the live-apply defect: the exact statements of
+        # tui_gateway/session_compression.py:167-171 must run on this engine without AttributeError.
+        engine = self.make(threshold=0.8, threshold_tokens_cap=0)
+        engine.update_model(model=ROUTE[0], context_length=1_000_000, base_url=ROUTE[1], api_mode=ROUTE[2])
+        cc = engine
+        compression = {"threshold_tokens": 256_000}
+        cc.threshold_tokens_cap = cc._coerce_threshold_tokens_cap(
+            compression.get("threshold_tokens", 256_000)
+        )
+        cc._threshold_tokens = cc._tail_token_budget = None
+        self.assertEqual(cc.threshold_tokens_cap, 256_000)
+        self.assertEqual(engine._settings["threshold_tokens_cap"], 256_000)
+        self.assertEqual(engine.threshold_tokens, 256_000)
+        # An absent key feeds the host default through the same call; an explicit null means "no cap".
+        self.assertEqual(cc._coerce_threshold_tokens_cap({}.get("threshold_tokens", 256_000)), 256_000)
+        self.assertIsNone(cc._coerce_threshold_tokens_cap({"threshold_tokens": None}.get("threshold_tokens", 256_000)))
+
     def test_preflight_keeps_the_overflow_checks_under_a_cap(self):
         # The earlier overflow checks use the window, not the trigger: a small capped trigger does not
         # weaken them, and it does not fire below its own value.
