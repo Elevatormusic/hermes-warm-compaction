@@ -18,7 +18,8 @@ from .rows import SendPolicy, api_content, attr, estimate_tokens, hermes_value, 
 logger = logging.getLogger(__name__)
 
 NAME = "warm_compaction"
-DEFAULTS: dict[str, Any] = {"threshold": 0.50, "tail_tokens": 0, "user_copy_chars": 24_000, "warm": True,
+DEFAULTS: dict[str, Any] = {"threshold": 0.50, "threshold_tokens_cap": 0, "tail_tokens": 0,
+                            "user_copy_chars": 24_000, "warm": True,
                             "summary_words": handoff.DEFAULT_SUMMARY_WORDS,
                             "warm_providers": "", "ledger": True, "fallback_format": "relaxed",
                             "ledger_on_failure": True, "timeout_s": warm.TIMEOUT_S}
@@ -259,6 +260,24 @@ class WarmCompactionEngine(ContextEngine):
     def _key_stamp(self) -> str:
         return key_stamp(warm.api_key_text(self._wc_api_key))
 
+    def _coerce_threshold_tokens_cap(self, value: Any) -> int | None:
+        """Normalize a live threshold cap, write it into the settings, and clamp the trigger.
+
+        Hermes core calls this method at session start from the live-config apply path
+        (tui_gateway/session_compression.py). The rules match the built-in compressor: 0, None,
+        an invalid value, and a negative value mean "no cap". The engine reads only its own
+        setting, so the value also goes into the settings, and the trigger drops to the new cap.
+        """
+        try:
+            ivalue = int(value) if value is not None else 0
+        except (TypeError, ValueError):
+            ivalue = 0
+        cap = ivalue if ivalue > 0 else None
+        self._settings["threshold_tokens_cap"] = int(cap) if cap else 0
+        if cap and self.threshold_tokens > cap:
+            self.threshold_tokens = cap
+        return cap
+
     def update_model(self, model: str, context_length: int, base_url: str = "", api_key: Any = "",
                      provider: str = "", api_mode: str = "") -> None:
         super().update_model(model, context_length, base_url=base_url, api_key=api_key, provider=provider,
@@ -272,6 +291,12 @@ class WarmCompactionEngine(ContextEngine):
         self._wc_route = (model, base_url, api_mode)
         self._wc_api_key = api_key
         self._wc_provider = provider
+        # An absolute token cap bounds the trigger on every window: the effective trigger is the lower of the
+        # threshold fraction of the context window and the cap. update_model recomputes the trigger, so the cap
+        # applies again on every call. 0 (the default) keeps the threshold fraction alone.
+        cap = _int(self._settings.get("threshold_tokens_cap"))
+        if cap > 0 and self.threshold_tokens > cap:
+            self.threshold_tokens = cap
 
     def update_from_response(self, usage: dict[str, Any]) -> None:
         usage = usage or {}
