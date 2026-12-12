@@ -140,6 +140,15 @@ class RegisterTest(unittest.TestCase):
                      "  ledger_on_failure:", "  timeout_s:"):
             self.assertIn(line + "\n", text)
 
+    def test_package_init_does_not_name_the_engine_api(self):
+        # Hermes reads the first 8192 characters of a user plugin __init__.py. When the text names
+        # register_context_engine or ContextEngine, Hermes also loads the folder with its context engine loader,
+        # which cannot make this engine and logs "loaded but no engine instance found" for each new agent.
+        text = (ROOT / "warm_compaction" / "__init__.py").read_text(encoding="utf-8-sig")[:8192]
+        self.assertNotIn("register_context_engine", text)
+        self.assertNotIn("ContextEngine", text)
+        self.assertTrue(callable(self.plugin.register))
+
     def test_the_alpha_files_are_gone(self):
         for name in ("checkpoint.py", "policy.py", "checkpoint.schema.json", "LICENSE.codex"):
             self.assertFalse((ROOT / "warm_compaction" / name).exists(), name)
