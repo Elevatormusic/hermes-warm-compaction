@@ -15,7 +15,6 @@ INSTRUCTION = "Write the handoff."
 def capture(rows, reply):
     """Make an invented capture. No provider or real credentials are used."""
     return {"route": ROUTE, "digests": [row_digest(r) for r in rows],
-            "anchor": (id(rows[0]), id(rows[-1])) if rows else None,
             "reply": {"content": reply["content"], "tool_calls": [
                 [c["id"], c["function"]["name"]] for c in reply.get("tool_calls", [])]},
             "body": {"model": ROUTE[0], "system": [{"type": "text", "text": "Synthetic rule.",

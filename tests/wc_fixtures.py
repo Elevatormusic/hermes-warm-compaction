@@ -53,7 +53,6 @@ def capture_for(rows, reply, *, route=ROUTE, body_extra=None, session="s1", syst
         "session_id": session,
         "route": tuple(route),
         "digests": [row_digest(row) for row in rows],
-        "anchor": (id(rows[0]), id(rows[-1])) if rows else None,
         "body": body,
         "reply": {
             "role": "assistant",

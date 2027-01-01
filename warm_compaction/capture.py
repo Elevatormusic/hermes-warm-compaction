@@ -244,9 +244,8 @@ class CaptureStore:
             digests = [row_digest(row) for row in conversation_history]
         except Exception:
             return None
-        anchor = (id(conversation_history[0]), id(conversation_history[-1])) if conversation_history else None
         entry = {"session_id": str(session_id), "route": (model, base_url, api_mode), "digests": digests, "body": None,
-                 "refusal": None, "key_stamp": self._stamp(session_id), "anchor": anchor}
+                 "refusal": None, "key_stamp": self._stamp(session_id)}
         with self._lock:
             entry["epoch"] = self._epochs.get(str(session_id), 0)
             self._open[str(api_request_id)] = entry

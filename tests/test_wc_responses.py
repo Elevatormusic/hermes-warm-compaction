@@ -16,7 +16,6 @@ INSTRUCTION = "Write a handoff. Use no tools."
 def capture(rows, reply, route=ROUTE, **controls):
     """Return a synthetic capture with the supported wire form."""
     return {"route": route, "digests": [row_digest(row) for row in rows],
-            "anchor": (id(rows[0]), id(rows[-1])) if rows else None,
             "body": {"model": route[0], "instructions": "Synthetic system text.", "store": False,
                      "input": responses.wire_rows(rows, route[1], model=route[0]), **controls},
             "reply": {"content": reply.get("content") or "", "tool_calls": [
@@ -214,7 +213,7 @@ class ResponsesBuildTest(unittest.TestCase):
             with self.subTest(route=route):
                 rows, reply = [user("Original synthetic question.")], assistant("Synthetic answer.")
                 saved = capture(rows, reply, route)
-                # Mutate the captured row in place so its identity anchor still holds and the digest check fires.
+                # Mutate the captured row in place so the digest check fires.
                 rows[0]["content"] = "Changed synthetic question."
                 messages = [*rows, reply]
                 original_capture, original_messages = copy.deepcopy(saved), copy.deepcopy(messages)

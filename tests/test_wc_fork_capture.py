@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import threading
 import unittest
 from types import SimpleNamespace
@@ -197,29 +196,7 @@ class EpochFenceAndAnchorTests(unittest.TestCase):
         self.assertTrue(all(epoch == 0 for epoch in store._epochs.values()) or
                         len(store._epochs) <= 3)
 
-    def test_capture_records_first_and_last_row_identity_anchor(self) -> None:
-        r0 = {"role": "system", "content": "system prompt"}
-        r1 = {"role": "user", "content": "first user"}
-        r2 = {"role": "assistant", "content": "earlier reply"}
-        r3 = {"role": "user", "content": "follow-up"}
-        history = [r0, r1, r2]
-        store = CaptureStore()
-        run_request(store, "req-anchor", history=history)
-        capture = store.latest(SESSION)
-        self.assertIsNotNone(capture)
-        self.assertEqual(tuple(capture["anchor"]), (id(r0), id(r2)))
-        self.assertTrue(all(type(value) is int for value in capture["anchor"]))
-        self.assertEqual(capture["digests"], [row_digest(r) for r in history])
-        json.dumps(capture["anchor"])
-
-        appended = [*history, r3]
-        count = len(capture["digests"])
-        self.assertEqual((id(appended[0]), id(appended[count - 1])), tuple(capture["anchor"]))
-        copied = copy.deepcopy(history)
-        self.assertEqual([row_digest(r) for r in copied], capture["digests"])
-        self.assertNotEqual((id(copied[0]), id(copied[-1])), tuple(capture["anchor"]))
-
-    def test_split_history_requires_live_identity_until_a_fresh_capture(self) -> None:
+    def test_split_history_compares_digests_not_row_objects(self) -> None:
         store = CaptureStore()
         history = [{"role": "user", "content": "before"}]
         run_request(store, "req-live", history=history)
@@ -230,15 +207,17 @@ class EpochFenceAndAnchorTests(unittest.TestCase):
         self.assertEqual(new_rows, [reply])
         self.assertEqual(trailing, [{"role": "user", "content": "next"}])
 
+        # Hermes hands the engine rebuilt row dicts; equal content still matches the capture.
         rebuilt = copy.deepcopy(appended)
+        new_rows, trailing = warm.split_history(capture, rebuilt)
+        self.assertEqual(new_rows, [reply])
+        self.assertEqual(trailing, [{"role": "user", "content": "next"}])
+
+        changed = copy.deepcopy(appended)
+        changed[0]["content"] = "rewritten"
         with self.assertRaises(warm.WarmRefusal) as caught:
-            warm.split_history(capture, rebuilt)
-        self.assertEqual(caught.exception.code, "no_capture")
-        legacy = dict(capture)
-        legacy.pop("anchor", None)
-        with self.assertRaises(warm.WarmRefusal) as caught:
-            warm.split_history(legacy, appended)
-        self.assertEqual(caught.exception.code, "no_capture")
+            warm.split_history(capture, changed)
+        self.assertEqual(caught.exception.code, "history_changed:digest")
 
         fresh_prefix = rebuilt[:1]
         run_request(store, "req-fresh", history=fresh_prefix, reply_text="fresh reply")
@@ -263,24 +242,23 @@ class EpochFenceAndAnchorTests(unittest.TestCase):
         self.assertEqual(caught.exception.detail["hist_index"], 0)
         self.assertEqual(caught.exception.detail["row_role"], "user")
 
-    def test_empty_history_anchor_is_none_and_new_capture_realings_anchor(self) -> None:
+    def test_empty_history_capture_is_recorded_and_a_later_capture_replaces_it(self) -> None:
         store = CaptureStore()
         run_request(store, "req-empty", history=[])
         empty_capture = store.latest(SESSION)
         self.assertIsNotNone(empty_capture)
-        self.assertIsNone(empty_capture.get("anchor"))
+        self.assertEqual(empty_capture["digests"], [])
 
         first_rows = [{"role": "user", "content": "old row"}, {"role": "assistant", "content": "old answer"}]
         run_request(store, "req-first", history=first_rows, reply_text="old answer")
-        first_anchor = store.latest(SESSION)["anchor"]
-        self.assertEqual(tuple(first_anchor), (id(first_rows[0]), id(first_rows[-1])))
+        first = store.latest(SESSION)
+        self.assertEqual(first["digests"], [row_digest(row) for row in first_rows])
 
         compacted_rows = [{"role": "user", "content": "summary row"},
                           {"role": "assistant", "content": "compacted answer"}]
         run_request(store, "req-second", history=compacted_rows, reply_text="compacted answer")
         second = store.latest(SESSION)
-        self.assertEqual(tuple(second["anchor"]), (id(compacted_rows[0]), id(compacted_rows[-1])))
-        self.assertNotEqual(tuple(second["anchor"]), tuple(first_anchor))
+        self.assertEqual(second["digests"], [row_digest(row) for row in compacted_rows])
 
 
 class FakePluginContext:

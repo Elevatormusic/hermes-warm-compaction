@@ -33,7 +33,6 @@ Changes in the fork [giodavTheBigfootGuy/hermes-warm-compaction](https://github.
 
 - A live tool row (with `name` and `tool_name`) and its DB-reloaded form (with `tool_name` only) now produce the same digest.
 - Concurrent engines or clones that share a session ID no longer invalidate each other's in-flight capture through the key stamp.
-- An in-place rewrite of a captured row is refused as `history_changed:digest` only for the same row objects; a list of copied rows is refused as `no_capture` with detail subcode `row_identity`.
 
 ### Limits
 

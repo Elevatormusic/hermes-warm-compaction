@@ -108,16 +108,6 @@ def split_history(capture: dict[str, Any], messages: list) -> tuple[list, list]:
         raise WarmRefusal("history_changed:capture_ahead", detail={
             "stage": "history", "subcode": "capture_ahead", "hist_count": len(messages), "wire_count": count,
         })
-    if count:
-        anchor = capture.get("anchor")
-        anchored = (
-            isinstance(anchor, (list, tuple)) and len(anchor) == 2
-            and id(messages[0]) == anchor[0] and id(messages[count - 1]) == anchor[1]
-        )
-        if not anchored:
-            raise WarmRefusal("no_capture", detail={
-                "stage": "history", "subcode": "row_identity", "hist_count": len(messages), "wire_count": count,
-            })
     for index, (row, expected) in enumerate(zip(messages[:count], digests)):
         if row_digest(row) != expected:
             raise WarmRefusal("history_changed:digest", detail={

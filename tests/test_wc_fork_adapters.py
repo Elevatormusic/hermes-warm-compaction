@@ -78,7 +78,6 @@ def make_capture(body: dict, history: list[dict], reply_row: dict, route: tuple)
         "route": route,
         "body": copy.deepcopy(body),
         "digests": [row_digest(row) for row in history],
-        "anchor": (id(history[0]), id(history[-1])) if history else None,
         "reply": {
             "content": reply_row.get("content") or "",
             "tool_calls": [
