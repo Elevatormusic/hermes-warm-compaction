@@ -278,7 +278,9 @@ class NativeTailTest(unittest.TestCase):
                          "input": responses.wire_rows(rows[:-1]), "max_output_tokens": 4096}
                         if mode == "codex_responses" else {"model": "fake", "system": system,
                             "messages": anthropic._rows(rows[:-1]), "max_tokens": 4096})
-                capture = {"route": engine._wc_route, "digests": [row_digest(row) for row in rows[:-1]], "body": body,
+                captured = rows[:-1]
+                capture = {"route": engine._wc_route, "digests": [row_digest(row) for row in captured], "body": body,
+                           "anchor": (id(captured[0]), id(captured[-1])),
                            "reply": {"content": rows[-1]["content"], "tool_calls": []}}
                 with patch.object(fixture.store, "latest", return_value=capture):
                     self.assertIs(engine._budget_capture(capture, rows), capture)
@@ -315,9 +317,12 @@ class NativeTailTest(unittest.TestCase):
         rows = [{"role": "user", "content": "synthetic"}]
         capture = {"route": engine._wc_route, "digests": [row_digest(rows[0])], "body": {
             "model": "fake", "instructions": "synthetic system", "store": False, "input": wire_rows(rows)},
+            "anchor": (id(rows[0]), id(rows[-1])),
             "reply": {"content": "synthetic reply", "tool_calls": []}}
         rows.append({"role": "assistant", "content": "synthetic reply"})
         self.assertIs(engine._budget_capture(capture, rows), capture)
+        wrong_anchor = {**capture, "anchor": (id(rows[0]), id(rows[-1]))}
+        self.assertIsNone(engine._budget_capture(wrong_anchor, rows))
         for field, value in (("instructions", ""), ("instructions", " synthetic system "), ("store", None)):
             bad = copy.deepcopy(capture)
             if field == "store":

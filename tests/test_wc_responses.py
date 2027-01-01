@@ -16,6 +16,7 @@ INSTRUCTION = "Write a handoff. Use no tools."
 def capture(rows, reply, route=ROUTE, **controls):
     """Return a synthetic capture with the supported wire form."""
     return {"route": route, "digests": [row_digest(row) for row in rows],
+            "anchor": (id(rows[0]), id(rows[-1])) if rows else None,
             "body": {"model": route[0], "instructions": "Synthetic system text.", "store": False,
                      "input": responses.wire_rows(rows, route[1], model=route[0]), **controls},
             "reply": {"content": reply.get("content") or "", "tool_calls": [
@@ -181,12 +182,15 @@ class ResponsesSourceTest(unittest.TestCase):
                 responses.wire_rows([user(text)], CODEX[1])
 
     def test_reasoning_ids_cannot_repeat_across_the_capture_boundary(self):
-        native = {"type": "reasoning", "id": "rs_fake", "encrypted_content": "fake-sealed-bytes"}
+        native = {"type": "reasoning", "id": "rs_fake", "encrypted_content": "fake-sealed-bytes",
+                  "_issuer_kind": "codex_backend", "_issuer_model": CODEX[0]}
         rows = [user("q"), assistant("old", codex_reasoning_items=[native]), user("q2")]
         reply = assistant("new", codex_reasoning_items=[copy.deepcopy(native)])
         saved = capture(rows, reply, CODEX)
-        with self.assertRaises(WarmRefusal):
+        with self.assertRaises(WarmRefusal) as caught:
             responses.build_request(saved, [*rows, reply], CODEX, 100_000, INSTRUCTION)
+        self.assertEqual(caught.exception.code, "source_transform_unsupported")
+        self.assertEqual(caught.exception.detail.get("subcode"), "reasoning_id_dup")
 
 
 class ResponsesBuildTest(unittest.TestCase):
@@ -210,12 +214,16 @@ class ResponsesBuildTest(unittest.TestCase):
             with self.subTest(route=route):
                 rows, reply = [user("Original synthetic question.")], assistant("Synthetic answer.")
                 saved = capture(rows, reply, route)
-                messages = [user("Changed synthetic question."), reply]
+                # Mutate the captured row in place so its identity anchor still holds and the digest check fires.
+                rows[0]["content"] = "Changed synthetic question."
+                messages = [*rows, reply]
                 original_capture, original_messages = copy.deepcopy(saved), copy.deepcopy(messages)
                 with self.assertRaises(WarmRefusal) as caught:
                     responses.build_request(saved, messages, route, 100_000, INSTRUCTION)
                 self.assertEqual(caught.exception.args, ("history_changed:digest",))
                 self.assertEqual(caught.exception.code, "history_changed:digest")
+                self.assertEqual(caught.exception.detail.get("subcode"), "digest")
+                self.assertEqual(caught.exception.detail.get("hist_index"), 0)
                 self.assertEqual(saved, original_capture)
                 self.assertEqual(messages, original_messages)
 
@@ -261,8 +269,9 @@ class ResponsesBuildTest(unittest.TestCase):
                  {"context_management": [{"type": "compaction"}]}, {"store": True},
                  {"tools": [{"type": "web_search"}]}]
         for options in cases:
-            with self.subTest(options=options), self.assertRaises(WarmRefusal):
+            with self.subTest(options=options), self.assertRaises(WarmRefusal) as caught:
                 responses.build_request(capture(rows, reply, **options), [*rows, reply], ROUTE, 100_000, INSTRUCTION)
+            self.assertEqual(caught.exception.code, "settings_unsupported")
 
     def test_consumer_wire_transform_is_refused(self):
         rows, reply = [user("q")], assistant("a")
@@ -273,30 +282,44 @@ class ResponsesBuildTest(unittest.TestCase):
 
     def test_late_scalar_transforms_are_refused(self):
         rows, reply = [user("q")], assistant("a")
-        cases = [{"instructions": " Synthetic system text. "}, {"model": " fake-model "},
-                 {"prompt_cache_key": "x" * 65}, {"prompt_cache_key": " cache "},
-                 {"reasoning": "low"}, {"include": "reasoning.encrypted_content"},
-                 {"temperature": True}, {"service_tier": " auto "},
-                 {"parallel_tool_calls": None}, {"prompt_cache_retention": None}, {"text": None},
-                 {"tools": [{"type": "function", "name": " read ", "parameters": {},
-                             "description": "synthetic", "strict": False}]}]
-        for options in cases:
-            with self.subTest(options=options), self.assertRaises(WarmRefusal):
+        cases = [({"instructions": " Synthetic system text. "}, "source_transform_unsupported", "scalar_shape"),
+                 ({"model": " fake-model "}, "source_transform_unsupported", "scalar_shape"),
+                 ({"prompt_cache_key": "x" * 65}, "source_transform_unsupported", "scalar_shape"),
+                 ({"prompt_cache_key": " cache "}, "source_transform_unsupported", "scalar_shape"),
+                 ({"reasoning": "low"}, "source_transform_unsupported", "field_type"),
+                 ({"include": "reasoning.encrypted_content"}, "source_transform_unsupported", "field_type"),
+                 ({"temperature": True}, "source_transform_unsupported", "field_type"),
+                 ({"service_tier": " auto "}, "source_transform_unsupported", "scalar_shape"),
+                 ({"parallel_tool_calls": None}, "settings_unsupported", None),
+                 ({"prompt_cache_retention": None}, "settings_unsupported", None),
+                 ({"text": None}, "settings_unsupported", None),
+                 ({"tools": [{"type": "function", "name": " read ", "parameters": {},
+                              "description": "synthetic", "strict": False}]},
+                  "source_transform_unsupported", "tool_schema_shape")]
+        for options, code, subcode in cases:
+            with self.subTest(options=options), self.assertRaises(WarmRefusal) as caught:
                 responses.build_request(capture(rows, reply, **options), [*rows, reply], ROUTE, 100_000, INSTRUCTION)
+            self.assertEqual(caught.exception.code, code)
+            if subcode is not None:
+                self.assertEqual(caught.exception.detail.get("subcode"), subcode)
 
     def test_missing_store_false_cannot_enable_provider_default_storage(self):
         rows, reply = [user("q")], assistant("a")
         saved = capture(rows, reply)
         saved["body"].pop("store")
-        with self.assertRaises(WarmRefusal):
+        with self.assertRaises(WarmRefusal) as caught:
             responses.build_request(saved, [*rows, reply], ROUTE, 100_000, INSTRUCTION)
+        self.assertEqual(caught.exception.code, "settings_unsupported")
 
     def test_new_opaque_reply_needs_issuer_and_model_stamps(self):
         rows = [user("q")]
         reply = assistant("a", codex_reasoning_items=[{"type": "reasoning", "encrypted_content": "fake"}])
         saved = capture(rows, reply, CODEX)
-        with self.assertRaises(WarmRefusal):
+        with self.assertRaises(WarmRefusal) as caught:
             responses.build_request(saved, [*rows, reply], CODEX, 100_000, INSTRUCTION)
+        self.assertEqual(caught.exception.code, "source_transform_unsupported")
+        self.assertEqual(caught.exception.detail.get("subcode"), "reasoning_provenance")
+        self.assertEqual(caught.exception.detail.get("stage"), "build_append")
 
     def test_capacity_counts_the_consumer_unknown_output_reserve(self):
         rows, reply = [user("q")], assistant("a")

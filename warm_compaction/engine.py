@@ -13,7 +13,7 @@ from agent.context_engine import ContextEngine
 
 from . import fallback, handoff, layout, ledger, native, protocol, warm
 from .capture import CaptureStore, key_stamp
-from .rows import SendPolicy, api_content, attr, estimate_tokens, hermes_value, sent_rows, sent_tokens
+from .rows import SendPolicy, api_content, attr, compact_json, estimate_tokens, hermes_value, sent_rows, sent_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,9 @@ NAME = "warm_compaction"
 DEFAULTS: dict[str, Any] = {"threshold": 0.50, "tail_tokens": 0, "user_copy_chars": 24_000, "warm": True,
                             "summary_words": handoff.DEFAULT_SUMMARY_WORDS,
                             "warm_providers": "", "ledger": True, "fallback_format": "relaxed",
-                            "ledger_on_failure": True, "timeout_s": warm.TIMEOUT_S}
+                            "ledger_on_failure": True, "timeout_s": warm.TIMEOUT_S,
+                            "prune_tokens": 100_000, "prune_min_result_chars": 8_000,
+                            "prune_min_reclaim_tokens": 16_000}
 FALLBACK_FORMATS = ("relaxed", "quoted")
 # The text of each section of a ledger-only summary: no model wrote a summary.
 LEDGER_ONLY_LINE = "- unknown: no model summary; see the work ledger and the copied user messages"
@@ -206,6 +208,10 @@ class WarmCompactionEngine(ContextEngine):
         self._post = post
         self._clock = clock
         self.threshold_percent = float(self._settings["threshold"])
+        self.prune_trigger_tokens = int(self._settings["prune_tokens"])
+        self.prune_min_result_chars = int(self._settings["prune_min_result_chars"])
+        self.prune_min_reclaim_tokens = int(self._settings["prune_min_reclaim_tokens"])
+        self._prune_rearm_tokens = 0
         self.last_real_prompt_tokens = 0
         self.compression_count = 0
         self.warm_last: dict[str, Any] | None = None
@@ -248,11 +254,14 @@ class WarmCompactionEngine(ContextEngine):
                         and pending[0] == old_session == self._wc_session_id
                         and pending[1] == self.compression_count):
                     self._note_warm_result(pending[2])
-                if old_session:
-                    self._store.forget(session_id=old_session)
+                for capture_session in dict.fromkeys((old_session, str(session_id or ""))):
+                    if capture_session:
+                        self._store.forget(session_id=capture_session)
             elif str(session_id or "") != self._wc_session_id:
                 self._clear_warm_failures()
             self._wc_session_id = str(session_id or "")
+            self._session_id = self._wc_session_id
+            self._prune_rearm_tokens = 0
         # The hooks do not get the key: the store asks the engine for the stamp of the key now.
         self._store.set_stamp(self._wc_session_id, self._key_stamp)
 
@@ -288,6 +297,20 @@ class WarmCompactionEngine(ContextEngine):
         tokens = self.last_prompt_tokens if prompt_tokens is None else prompt_tokens
         return self.threshold_tokens > 0 and _int(tokens) >= self.threshold_tokens
 
+    def would_proactively_prune(self, current_tokens: int | None = None) -> bool:
+        """Whether the independent cold-cache prune is configured and above its trigger."""
+        return self.prune_trigger_tokens > 0 and (
+            current_tokens is None or current_tokens >= self.prune_trigger_tokens)
+
+    def prune_tool_results_only(self, messages: list, current_tokens: int | None = None, *,
+                                cold_cache: bool = False, turn_start: int | None = None) -> tuple[list, int]:
+        """Archive and stub old tool results without making an LLM call."""
+        from .prune import prune
+        result = prune(self, messages, current_tokens, cold_cache=cold_cache, turn_start=turn_start)
+        if result[0] != messages and self._wc_session_id:
+            self._store.forget(session_id=self._wc_session_id, reason="prune")
+        return result
+
     def should_compress_preflight(self, messages: list) -> bool:
         """The history estimate, with the system rows and tool schemas of a usable capture, reaches the threshold;
         or with the reply reserve it does not fit in the window. Without a usable capture (after a restart, for
@@ -322,6 +345,7 @@ class WarmCompactionEngine(ContextEngine):
             self._clear_warm_failures()
         # The calibration of the old session: Hermes uses the real prompt count as a floor unless the latch is set.
         self.last_real_prompt_tokens = 0
+        self._prune_rearm_tokens = 0
         self.awaiting_real_usage_after_compression = False
 
     def get_status(self) -> dict[str, Any]:
@@ -360,12 +384,15 @@ class WarmCompactionEngine(ContextEngine):
         memory = sanitize_memory(memory_context)
         record: dict[str, Any] = {"path": None, "reason": None, "elapsed_s": None, "prompt_tokens": None,
                                   "cached_tokens": None}
+        pointer = handoff.transcript_pointer(attempt[3])
+        pointer_suffix = "\n\n" + pointer if pointer else ""
+        pointer_tokens = estimate_tokens(pointer_suffix)
         if budget is not None and overhead is not None and self._summary_budget(overhead, reserve) == 0:
             # A usable capture proves that no summary can fit. Do not send either summary request.
             record.update(reason="summary_too_large", fallback_reason="summary_too_large")
             return self._abort(messages, record, started, attempt)
         summary = self._warm_summary(messages, capture, focus_topic, memory, prefixes, record, attempt)
-        if summary is not None and not self._summary_fits(summary, overhead, reserve):
+        if summary is not None and not self._summary_fits(summary + pointer_suffix, overhead, reserve):
             # A dense handoff can pass the byte gate and still not fit below the threshold: the next request would
             # compact again at once. The fallback summary has a smaller limit.
             logger.warning("Warm compaction summary does not fit in the free context; using the fallback summary")
@@ -383,7 +410,8 @@ class WarmCompactionEngine(ContextEngine):
             failure: dict[str, Any] = {}
             metadata: dict[str, Any] = {}
             summary, _tokens = fallback.llm_summary(
-                self._llm, [*messages[:start], *removed], prefixes, focus_topic=focus_topic, memory_context=memory,
+                self._llm, [*messages[:start], *removed], prefixes, tail_messages=messages[start:],
+                focus_topic=focus_topic, memory_context=memory,
                 task=self._task, summary_words=self._settings["summary_words"],
                 timeout_s=float(self._settings["timeout_s"]),
                 ready=lambda: not self._cancelled() and self._attempt() == attempt, failure=failure,
@@ -394,8 +422,8 @@ class WarmCompactionEngine(ContextEngine):
             for key in ("output_tokens", "requested_max_tokens", "end_marker", "attempts", "body_tokens"):
                 if key in reply_metadata:
                     record["fallback_" + key] = reply_metadata[key]
-            if summary is not None and (estimate_tokens(summary) > SUMMARY_RESERVE
-                                        or not self._summary_fits(summary, overhead, reserve)):
+            if summary is not None and (estimate_tokens(summary + pointer_suffix) > SUMMARY_RESERVE
+                                        or not self._summary_fits(summary + pointer_suffix, overhead, reserve)):
                 # A dense summary (CJK, for example) above the reserve: the tail would cut more than the
                 # transcript had. Or above the room (a large system prompt and a low threshold): the next request
                 # would compact again at once. Keep history when the summary does not fit.
@@ -419,23 +447,30 @@ class WarmCompactionEngine(ContextEngine):
             stub = "\n\n".join(f"{heading}\n{LEDGER_ONLY_LINE}" for heading in handoff.HEADINGS)
             # Leave room for the cut quote of a long prepended request, as on the fallback path.
             quote_room = fallback.CUT_QUOTE_CHARS // 4 if prepend else 0
-            room = min(ledger.MAX_TOKENS,
-                       self._summary_budget(overhead, reserve) - estimate_tokens(stub) - quote_room - 4)
+            room_left = self._summary_budget(overhead, reserve) - estimate_tokens(stub) - quote_room - pointer_tokens
+            room = min(ledger.MAX_TOKENS, room_left - 4)
             block = ledger.build(messages[:start], prefixes, room) if room > 0 else ""
-            if block and self._summary_fits(stub + "\n\n" + block, overhead, reserve):
+            if block and self._summary_fits(stub + "\n\n" + block + pointer_suffix, overhead, reserve):
                 summary = stub + "\n\n" + block
                 record["path"] = "ledger"
         if summary is None:
             return self._abort(messages, record, started, attempt)
+        if record["path"] in ("warm", "fallback"):
+            warnings = handoff.filling_warnings(summary)
+            if warnings:
+                # Diagnostic only: another gate rejection would cost another LLM call.
+                record["quality_warnings"] = warnings
+                logger.warning("warm_compaction handoff contains placeholders: %s", ", ".join(warnings))
         if self._settings["ledger"] and record["path"] != "ledger":
             # The work ledger: commands, results, and file changes of the rows before the tail, written by code.
             # It takes the summary budget that the summary left, with room for a fallback cut quote.
             quote_room = fallback.CUT_QUOTE_CHARS // 4 if record["path"] == "fallback" and prepend else 0
             ledger_tokens = min(ledger.MAX_TOKENS, self._summary_budget(overhead, reserve)
-                                - estimate_tokens(summary) - quote_room - 4)
+                                - estimate_tokens(summary) - quote_room - pointer_tokens - 4)
             block = ledger.build(messages[:start], prefixes, ledger_tokens) if ledger_tokens > 0 else ""
             if block:
                 summary = summary.rstrip() + "\n\n" + block
+        summary = summary.rstrip() + pointer_suffix
         # The prepended user row must be in the tail: when it does not fit in the room, keep its start and end.
         # With an unknown overhead, the room is unknown too: the row keeps only its minimum. The room is after the
         # tail as the cap cuts it: an uncut large tool result would leave no room.
@@ -594,6 +629,7 @@ class WarmCompactionEngine(ContextEngine):
                 raise warm.WarmRefusal(f"gate:{reason}")
         except warm.WarmRefusal as refusal:
             record["reason"] = refusal.code
+            record["refusal_detail"] = warm.diagnostic_detail(refusal.detail)
             return None
         except Exception as error:
             record["reason"] = f"error:{fallback.error_class(error)}"
@@ -797,11 +833,13 @@ class WarmCompactionEngine(ContextEngine):
             self.warm_last = record
             logger.info("warm_compaction: path=%s reason=%s elapsed_s=%s prompt_tokens=%s cached_tokens=%s "
                         "fallback_reason=%s fallback_output_tokens=%s fallback_requested_max_tokens=%s "
-                        "fallback_end_marker=%s fallback_attempts=%s fallback_body_tokens=%s",
+                        "fallback_end_marker=%s fallback_attempts=%s fallback_body_tokens=%s "
+                        "quality_warnings=%s refusal_detail=%s",
                         record["path"], record["reason"], record["elapsed_s"], record["prompt_tokens"],
                         record["cached_tokens"], record.get("fallback_reason"), record.get("fallback_output_tokens"),
                         record.get("fallback_requested_max_tokens"), record.get("fallback_end_marker"),
-                        record.get("fallback_attempts"), record.get("fallback_body_tokens"))
+                        record.get("fallback_attempts"), record.get("fallback_body_tokens"),
+                        record.get("quality_warnings"), compact_json(record.get("refusal_detail") or {}))
 
     def _clear_warm_failures(self) -> None:
         self._warm_failures = 0
@@ -861,11 +899,22 @@ class WarmCompactionEngine(ContextEngine):
                                                                   **context)
         if message is None:
             return None
+        approx = context.get("approx_tokens")
+        threshold = context.get("threshold_tokens")
+        progress = ""
+        if isinstance(approx, (int, float)) and not isinstance(approx, bool) and approx > 0:
+            values = f"~{int(approx):,} tokens"
+            if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and threshold > 0:
+                values += f"; threshold {int(threshold):,}"
+            if phase == "idle" and context.get("idle_seconds") is not None:
+                progress = f"\u26a0 Idle compaction after {context['idle_seconds']}s ({values}) via warm_compaction."
+            else:
+                progress = f"\u26a0 Compacting context ({values}) via warm_compaction."
         with self._wc_result_lock:
             notice, self._warm_notice = self._warm_notice, None
             if notice is not None:
-                return notice
+                return notice + ("\n" + progress if progress else "")
             if self._native_notice_pending:
                 self._native_notice_pending = False
-                return native.NOTICE
-        return message
+                return native.NOTICE + ("\n" + progress if progress else "")
+        return progress or message

@@ -266,16 +266,22 @@ def row_digest(row: Any) -> str:
 
     Hermes can pass assembled content to the hook and keep the same text in stored api_content.
     Both forms must have the same digest. Role, tool, and native replay fields stay in the digest.
+    A live tool row carries both name and tool_name while a DB-reloaded row carries tool_name only;
+    both name the same tool and must hash equally.
     """
+    role = attr(row, "role")
+    name = attr(row, "name")
+    if name is None and role == "tool":
+        name = attr(row, "tool_name")
     canonical = {
-        "role": attr(row, "role"),
+        "role": role,
         "content": api_content(row),
         "tool_call_id": attr(row, "tool_call_id"),
-        "name": attr(row, "name"),
+        "name": name,
         "tool_calls": [list(call) for call in tool_calls_of(row)],
         # Native replay fields can change the provider input without changing the visible text.
-        "native": {name: attr(row, name) for name in (
-            "reasoning_content", "reasoning_details", "codex_message_items", "codex_reasoning_items",
+        "native": {field: attr(row, field) for field in (
+            "reasoning", "reasoning_content", "reasoning_details", "codex_message_items", "codex_reasoning_items",
             "codex_checkpoint_items", "codex_reasoning_trimmed", "phase", "anthropic_content_blocks",
             "_anthropic_content_blocks", "call_id", "response_item_id")},
     }

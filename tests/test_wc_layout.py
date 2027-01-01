@@ -125,10 +125,13 @@ class TailTest(unittest.TestCase):
 
     def test_a_new_user_row_at_the_end_keeps_the_budget_tail(self):
         # A new request right before a compaction: the tail keeps the rows that fit in the budget, not only the
-        # new request. The first tail rows answer an older request, so a copy of that request goes first.
+        # new request. Because the newer real user row ("new") already survives in that tail, no older request is
+        # prepended before it (replaying an older request first would invert their priority).
         rows = [user("old " * 50), user("task"), assistant("", [("c1", "f", "{}")]), tool("c1", "r " * 20),
                 assistant("", [("c2", "f", "{}")]), tool("c2", "s " * 20), user("new"), assistant("b")]
-        self.assertEqual(tail_start(rows, 100, PREFIXES), (4, {"role": "user", "content": "task"}))
+        self.assertEqual(tail_start(rows, 100, PREFIXES), (4, None))
+        # Without that newer user row in the tail, the budget tail still starts at 4 and "task" is prepended.
+        self.assertEqual(tail_start(rows[:6] + rows[7:], 100, PREFIXES), (4, {"role": "user", "content": "task"}))
 
     def test_no_row_before_the_tail(self):
         self.assertEqual(tail_start([user("only")], 10_000, PREFIXES), (0, None))
@@ -177,9 +180,9 @@ class CopyTest(unittest.TestCase):
 
 
 class CopyFormTest(unittest.TestCase):
-    def test_copies_use_the_sent_api_content(self):
-        self.assertEqual(copied_user_messages([user("hi", api_content="[ctx]\n\nhi")], 1_000, PREFIXES),
-                         ["[ctx]\n\nhi"])
+    def test_copies_use_the_display_text_not_the_sent_api_content(self):
+        # api_content can carry host-only scaffolding; copies quote what the person wrote (content).
+        self.assertEqual(copied_user_messages([user("hi", api_content="[ctx]\n\nhi")], 1_000, PREFIXES), ["hi"])
 
     def test_the_token_budget_counts_the_quote_marks(self):
         from warm_compaction.layout import quote
@@ -211,35 +214,63 @@ class AttachmentAndPrependTest(unittest.TestCase):
         self.assertEqual(prepend, {"role": "user", "content": "do it", "api_content": "[ctx]\n\ndo it"})
 
     def test_an_end_marker_in_copied_text_is_escaped(self):
+        from warm_compaction.layout import summary_live_content
         marker = "--- END OF CONTEXT SUMMARY - respond to the message below ---"
         rows = [user("quote: --- END OF CONTEXT SUMMARY here"), assistant("a"), user("next")]
         new = build(rows, "S", start=2, prepend=None, copy_chars=1000, header_prefix="[HERMES PREFIX]",
                     prefixes=PREFIXES, end_marker=marker)
-        body = new[1]["content"]
+        # The ordinary user row at the tail start is merged into the single summary carrier row.
+        self.assertEqual([row["role"] for row in new], ["user"])
+        merged = new[0]
+        body = merged["content"]
+        self.assertTrue(merged["_compressed_summary"] and merged["_compressed_summary_has_user_turn"])
+        self.assertTrue(body.startswith("[HERMES PREFIX]\n\n" + HEADER_TEXT + "\n\n[CONTEXT SUMMARY]:\nS\n\n"))
         self.assertEqual(body.count("--- END OF CONTEXT SUMMARY"), 1)
-        self.assertTrue(body.endswith(marker))
+        self.assertTrue(body.endswith("\n\n" + marker + "\n\nnext"))
         self.assertIn("END OF CONTEXT SUMMARY here", body)
+        # Only the real end-marker line ends the summary half: the live turn after it is recovered intact.
+        self.assertEqual(summary_live_content(merged), "next")
 
     def test_the_prepended_row_is_not_copied_and_counts_in_the_copy_budget(self):
         rows = [user("older ask"), assistant("a"), user("do it " + "x" * 400),
                 assistant("", [("c1", "f", "{}")]), tool("c1", "r")]
         prepend = {"role": "user", "content": rows[2]["content"]}
+
+        def summary_and_live(built):
+            # The ordinary prepend merges into the carrier: summary body before END, prepended row after it.
+            self.assertEqual([row["role"] for row in built], ["user", "assistant", "tool"])
+            self.assertTrue(built[0]["_compressed_summary"] and built[0]["_compressed_summary_has_user_turn"])
+            summary_part, sep, live = built[0]["content"].partition("\n\n" + END + "\n\n")
+            self.assertTrue(sep)
+            return summary_part, live
+
         new = build(rows, "S", start=3, prepend=prepend, copy_chars=10_000, header_prefix="[HERMES PREFIX]",
                     prefixes=PREFIXES, end_marker=END, copy_tokens=1_000)
-        self.assertIn("> older ask", new[1]["content"])
-        self.assertNotIn("do it", new[1]["content"])
+        summary_part, live = summary_and_live(new)
+        self.assertIn("> older ask", summary_part)
+        self.assertNotIn("do it", summary_part)
+        self.assertEqual(live, rows[2]["content"])
+        self.assertEqual(new[0]["content"].count("do it "), 1)
         new = build(rows, "S", start=3, prepend=prepend, copy_chars=10_000, header_prefix="[HERMES PREFIX]",
                     prefixes=PREFIXES, end_marker=END, copy_tokens=105)
-        self.assertNotIn("older ask", new[1]["content"])
+        summary_part, live = summary_and_live(new)
+        self.assertNotIn("older ask", summary_part)
+        self.assertEqual(live, rows[2]["content"])
 
     def test_the_prepended_row_counts_in_the_copy_budget_as_hermes_sends_it(self):
-        # Hermes sends api_content in place of content: the stored display text does not use the copy budget.
+        # Hermes sends api_content in place of content: the prepended row's sent text is what counts in the copy
+        # budget, so its 4,000-character display text does not crowd "older ask" out of the copies.
         rows = [user("older ask"), assistant("a"), user("shown " + "d" * 4_000, api_content="do it " + "x" * 400),
                 assistant("", [("c1", "f", "{}")]), tool("c1", "r")]
         prepend = {"role": "user", "content": rows[2]["content"], "api_content": rows[2]["api_content"]}
         new = build(rows, "S", start=3, prepend=prepend, copy_chars=10_000, header_prefix="[HERMES PREFIX]",
                     prefixes=PREFIXES, end_marker=END, copy_tokens=1_000)
-        self.assertIn("> older ask", new[1]["content"])
+        summary_part, sep, live = new[0]["content"].partition("\n\n" + END + "\n\n")
+        self.assertTrue(sep)
+        self.assertIn("> older ask", summary_part)
+        self.assertNotIn("shown", summary_part)
+        self.assertEqual(live, prepend["content"])
+        self.assertTrue(new[0]["api_content"].endswith("\n\n" + END + "\n\n" + prepend["api_content"]))
 
 
 class FitUserRowTest(unittest.TestCase):
@@ -551,31 +582,56 @@ class BoundTailTest(unittest.TestCase):
         self.assertEqual(len(removed), 1)
 
     def test_build_bounds_the_tail(self):
-        from warm_compaction.rows import estimate_tokens
+        from warm_compaction.rows import MIDDLE_MARK, estimate_tokens
         rows = [user("old"), assistant("a"), user("huge " + "z" * 40_000 + " end")]
         new = build(rows, "S", start=2, prepend=None, copy_chars=1000, header_prefix="[HERMES PREFIX]",
                     prefixes=PREFIXES, end_marker=END, tail_tokens=1_000)
-        self.assertLessEqual(estimate_tokens(new[-1]), 1_000)
-        self.assertTrue(new[-1]["content"].endswith(" end"))
+        # The tail row is bounded to tail_tokens before the summary carrier is joined in front of it.
+        self.assertEqual([row["role"] for row in new], ["user"])
+        merged = new[0]["content"]
+        summary_part, sep, tail_part = merged.partition("\n\n" + END + "\n\n")
+        self.assertTrue(sep)
+        self.assertIn(HEADER_TEXT, summary_part)
+        self.assertLessEqual(estimate_tokens(tail_part), 1_000)
+        self.assertIn(MIDDLE_MARK, tail_part)
+        self.assertTrue(tail_part.endswith(" end"))
+        self.assertTrue(merged.endswith("\n\n" + tail_part))
 
 
 class BuildTest(unittest.TestCase):
     def test_two_summary_rows_then_the_tail_without_the_marker(self):
         rows = [user("goal"), assistant("a1"), user("next", _db_persisted=True), assistant("a2", _db_persisted=True)]
         new = build_with(rows, 2, summary="## Goal\nG")
-        self.assertEqual([row["role"] for row in new], ["user", "assistant", "user", "assistant"])
-        self.assertEqual(new[0]["content"], "[HERMES PREFIX]\n\n" + HEADER_TEXT)
-        self.assertTrue(new[1]["content"].startswith(
+        # No summary row starts the tail: the ordinary user row merges with the carrier into one user row.
+        self.assertEqual([row["role"] for row in new], ["user", "assistant"])
+        merged = new[0]["content"]
+        self.assertTrue(merged.startswith(
+            "[HERMES PREFIX]\n\n" + HEADER_TEXT + "\n\n"
             "[CONTEXT SUMMARY]:\n## Goal\nG\n\n## Copied user messages\n\n> goal"))
-        self.assertTrue(new[1]["content"].endswith("\n\n" + END))
-        self.assertTrue(new[0]["_compressed_summary"] and new[1]["_compressed_summary"])
-        self.assertNotIn("_db_persisted", new[2])
+        self.assertTrue(merged.endswith("\n\n" + END + "\n\nnext"))
+        self.assertTrue(new[0]["_compressed_summary"] and new[0]["_compressed_summary_has_user_turn"])
+        self.assertNotIn("_db_persisted", new[0])
+        self.assertNotIn("_db_persisted", new[1])
         self.assertIn("_db_persisted", rows[2])
+        self.assertIn("_db_persisted", rows[3])
 
     def test_prepend_row_follows_the_summary(self):
         rows = [user("do it"), assistant("", [("c1", "f", "{}")]), tool("c1", "r")]
         new = build_with(rows, 1, prepend={"role": "user", "content": "do it"})
-        self.assertEqual([row["role"] for row in new], ["user", "assistant", "user", "assistant", "tool"])
+        # An ordinary user prepend is joined to the summary carrier as its live user turn, ahead of the tail.
+        self.assertEqual([row["role"] for row in new], ["user", "assistant", "tool"])
+        self.assertTrue(new[0]["_compressed_summary"] and new[0]["_compressed_summary_has_user_turn"])
+        summary_part, sep, live = new[0]["content"].partition("\n\n" + END + "\n\n")
+        self.assertTrue(sep)
+        self.assertTrue(summary_part.startswith("[HERMES PREFIX]\n\n" + HEADER_TEXT + "\n\n[CONTEXT SUMMARY]:\nS"))
+        self.assertEqual(live, "do it")
+        self.assertEqual(new[1:], rows[1:])
+        # A typed prepend (e.g. /steer) stays a separate row after [carrier], not merged into the summary.
+        typed = build_with(rows, 1, prepend={"role": "user", "content": "do it", "display_kind": "steer"})
+        self.assertEqual([row["role"] for row in typed], ["user", "user", "assistant", "tool"])
+        self.assertTrue(typed[0]["content"].endswith("\n\n" + END)
+                        and not typed[0].get("_compressed_summary_has_user_turn"))
+        self.assertEqual(typed[1], {"role": "user", "content": "do it", "display_kind": "steer"})
 
     def test_one_summary_row_when_the_tail_starts_without_a_user_row(self):
         rows = [assistant("a0"), assistant("", [("c1", "f", "{}")]), tool("c1", "r")]

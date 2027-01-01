@@ -31,7 +31,7 @@ config_schema:
   ledger:
     type: bool
     default: true
-    description: Add the work ledger (commands with exit codes and first error lines, changed files) after the summary. Set false for comparison runs.
+    description: Add the compact work ledger (deduplicated commands with exit codes and final error lines, changed files) after the summary. Set false for comparison runs.
   fallback_format:
     type: str
     default: relaxed
@@ -52,3 +52,15 @@ config_schema:
     type: str
     default: ""
     description: Comma-separated provider names that may use the warm path. Empty means every provider.
+  prune_tokens:
+    type: int
+    default: 100000
+    description: Independent cold-cache tool-result prune trigger in tokens. Set 0 to disable; does not change the compaction threshold.
+  prune_min_result_chars:
+    type: int
+    default: 8000
+    description: Minimum characters in an old tool result before cold-cache pruning considers it.
+  prune_min_reclaim_tokens:
+    type: int
+    default: 16000
+    description: Minimum estimated tokens a cold-cache prune must reclaim before Hermes commits its archived stubs.

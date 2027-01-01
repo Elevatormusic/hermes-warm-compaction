@@ -15,7 +15,8 @@ from .handoff import (
     OPTIONAL_HEADINGS, SUMMARY_WORDS_TOKEN,
     extras, gate_content,
 )
-from .layout import COPY_HEADING, CUT_NOTE, is_real_user, is_summary, quote
+from .layout import (COPY_HEADING, CUT_NOTE, HEADER_TEXT, is_real_user, is_summary, live_user_row, quote,
+                     summary_live_content)
 from .rows import (  # noqa: F401 - MIDDLE_MARK is part of this module's names.
     MIDDLE_MARK, REFERENCE_CHARS, cut_middle as _cut_middle,
     api_content, attr, compact_json, estimate_tokens, plain_text, strip_think, tool_calls_of, visible_text,
@@ -77,9 +78,12 @@ Rules:
 - Distinguish requested or prohibited actions from observed results. A rule does not prove compliance.
 - Do not infer a goal from a prohibition, or infer that an action did not start because no result was reported.
 - Copy names, identifiers, values, paths, and commands exactly.
-- Write in the language of the conversation. Use short bullets. Use at most {summary_words} words.
+- Write all headings, status tags, and structural prose in English. Quote user messages verbatim in their original \
+language. Use short bullets. Use at most {summary_words} words.
 - The transcript can be shortened. "[earlier summary]" marks the summary of older turns. "[first user message]" \
-marks the first message of the user.
+marks the first message of the user. "[latest assistant reply - kept in tail]" and \
+"[latest user message - kept in tail]" mark newer evidence that remains verbatim in the live tail; use them when \
+judging the current goal, completion, and next step.
 
 Use these five headings, in this order, each on its own line. Start the reply with "## Goal":
 Each section must contain only bullets with one JSON string after "- ", or its exact unknown line below.
@@ -92,7 +96,8 @@ Do not copy text that contains "[cut]". Keep each reported scope and condition.
 The current goal of the user. Use "- goal unknown" when no usable goal was reported.
 
 ## User instructions
-Each instruction, rule, or preference from the user that still applies. Use "- instructions unknown" when no \
+Each instruction, rule, or preference from the user that still applies. Quote only explicit user messages; never \
+paraphrase profile, memory, or skill text into a user instruction. Use "- instructions unknown" when no \
 usable instruction was reported.
 
 ## Current state
@@ -105,7 +110,8 @@ Identifiers, names, values, and results that the next step needs. \
 Use the exact line "- facts unknown" when no usable facts were reported.
 
 ## Next step
-The next action that the user asked for and its exact target. Use "- next step unknown" when no usable next \
+Quote only an action still requested by the latest non-cancelled user message after the latest completion report. \
+Never select an old request that was completed, cancelled, or replaced. Use "- next step unknown" when no usable next \
 step was reported. Do not add a condition, delay, or permission that the user did not require.
 
 End the summary with this line:
@@ -120,7 +126,7 @@ FALLBACK_INSTRUCTION = FALLBACK_INSTRUCTION_TEMPLATE.replace(SUMMARY_WORDS_TOKEN
 # quotes. A small model can write it. The work ledger keeps the exact command results and file changes.
 RELAXED_INSTRUCTION_TEMPLATE = (
     FALLBACK_INSTRUCTION_TEMPLATE[:FALLBACK_INSTRUCTION_TEMPLATE.index("Use these five headings")]
-    + INSTRUCTION_TEMPLATE[INSTRUCTION_TEMPLATE.index("Use these six headings"):]
+    + INSTRUCTION_TEMPLATE[INSTRUCTION_TEMPLATE.index("Use these "):]
     + "\nEnd the summary with this line:\n" + END_LINE + "\n")
 
 
@@ -146,7 +152,13 @@ def _summary_text(row: Any, prefixes: tuple[str, ...]) -> str:
     for prefix in sorted({*prefixes, LEGACY_PREFIX}, key=len, reverse=True):
         if prefix and text.startswith(prefix):
             text = text[len(prefix):].strip()
+            if text.startswith(HEADER_TEXT):
+                text = text[len(HEADER_TEXT):].strip()
             break
+    # A native single-user carrier has the host header and the plugin's legacy summary prefix; the historical
+    # two-row carrier exposed only the latter on its assistant body row.
+    if text.startswith(LEGACY_PREFIX):
+        text = text[len(LEGACY_PREFIX):].strip()
     return text.split(END_MARKER, 1)[0].strip()
 
 
@@ -274,14 +286,15 @@ def _row_content(row: Any, full: str, shown: str) -> list[str]:
 
 
 def transcript(messages: list, prefixes: Iterable[str], reserve_chars: int = 0, reserve_tokens: int = 0,
-               *, _content: list[str] | None = None) -> str:
-    """Return a bounded transcript: the earlier summary, the first user message, then the newest rows.
+               *, tail_messages: Iterable[Any] = (), _content: list[str] | None = None) -> str:
+    """Return a bounded transcript: earlier context, newest folded rows, and labelled live-tail evidence.
 
     Each row entry keeps at most ROW_CHARS characters (its start and its end), so that one long row cannot
     push all earlier turns out. The oldest row that does not fit in the remaining budget is cut to fit.
     reserve_chars and reserve_tokens are taken from the budget for other text in the same request.
     """
     prefixes = tuple(prefixes)
+    tail_messages = list(tail_messages)
     head = []
     earlier = _earlier_summary(messages, prefixes)
     if earlier:
@@ -289,12 +302,32 @@ def transcript(messages: list, prefixes: Iterable[str], reserve_chars: int = 0, 
         head.append("[earlier summary]\n" + earlier)
     first = next((row for row in messages if is_real_user(row, prefixes)), None)
     if first is not None:
+        first = live_user_row(first)
         # The start and the end: a long request often has the question or the output rules at the end.
         head.append("[first user message]\n" + _bound(visible_text(api_content(first)).strip(), FIRST_USER_CHARS,
                                                       FIRST_USER_TOKENS, middle=True))
         if _content is not None:
             full = "[first user message]\n" + visible_text(api_content(first)).strip()
             _content.extend(_row_content(first, full, head[-1]))
+    latest_assistant = next((row for row in reversed(tail_messages)
+                             if attr(row, "role") == "assistant" and not tool_calls_of(row)
+                             and visible_text(api_content(row)).strip()), None)
+    latest_user = next((row for row in reversed(tail_messages) if is_real_user(row, prefixes)), None)
+    if latest_user is not None:
+        latest_user = live_user_row(latest_user)
+    for label, row, text in (
+        ("[latest assistant reply - kept in tail]", latest_assistant,
+         visible_text(api_content(latest_assistant)).strip() if latest_assistant is not None else ""),
+        ("[latest user message - kept in tail]", latest_user,
+         visible_text(attr(latest_user, "content")).strip() if latest_user is not None else ""),
+    ):
+        if row is None:
+            continue
+        full = label + "\n" + text
+        part = label + "\n" + _bound(text, FIRST_USER_CHARS, FIRST_USER_TOKENS, middle=True)
+        head.append(part)
+        if _content is not None:
+            _content.extend(_row_content(row, full, part))
     budget = TRANSCRIPT_CHARS - reserve_chars - sum(len(part) + 2 for part in head)
     tokens = TRANSCRIPT_TOKENS - reserve_tokens - sum(estimate_tokens(part) + 1 for part in head)
     # A tool row takes the names of the nearest earlier tool calls. Providers can use the same call id again
@@ -314,7 +347,9 @@ def transcript(messages: list, prefixes: Iterable[str], reserve_chars: int = 0, 
     for index in range(len(messages) - 1, -1, -1):
         row = messages[index]
         if is_summary(row, prefixes):
-            continue
+            if summary_live_content(row) is None:
+                continue
+            row = live_user_row(row)
         full = render_row(row, turn_names[index])
         part = _bound(full, ROW_CHARS, ROW_TOKENS, middle=True)
         cost = estimate_tokens(part) + 1
@@ -608,7 +643,7 @@ def _construct_current_state(text: str, original: str | _SourceTable, prefixes: 
 
 def llm_summary(llm: Any, messages: list, prefixes: Iterable[str], *, focus_topic: str | None = None,
                 memory_context: str = "", task: str | None = TASK, timeout_s: float = TIMEOUT_S,
-                summary_words: int = DEFAULT_SUMMARY_WORDS,
+                summary_words: int = DEFAULT_SUMMARY_WORDS, tail_messages: Iterable[Any] = (),
                 ready: Callable[[], bool] | None = None,
                 failure: dict[str, Any] | None = None, quoted: bool = True,
                 metadata: dict[str, Any] | None = None) -> tuple[str | None, int | None]:
@@ -634,7 +669,8 @@ def llm_summary(llm: Any, messages: list, prefixes: Iterable[str], *, focus_topi
     # The start (the focus line) and the end of a large memory context.
     extra = _bound(extras(focus_topic, memory_context), EXTRAS_CHARS, EXTRAS_TOKENS, middle=True)
     content: list[str] = []
-    original = transcript(messages, prefixes, len(extra), estimate_tokens(extra), _content=content)
+    original = transcript(messages, prefixes, len(extra), estimate_tokens(extra),
+                          tail_messages=tail_messages, _content=content)
     source = _SourceTable(original, _earlier_summary(messages, prefixes), extra, content)
     reason: str | None = None  # The failure code of the previous attempt; the loop only continues after one.
     marker_failed = False  # True after any reply failed the end-marker check.

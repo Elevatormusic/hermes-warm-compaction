@@ -2,6 +2,43 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## Fork
+
+Changes in the fork [giodavTheBigfootGuy/hermes-warm-compaction](https://github.com/giodavTheBigfootGuy/hermes-warm-compaction) of [Elevatormusic/hermes-warm-compaction](https://github.com/Elevatormusic/hermes-warm-compaction). Development of this fork was done with moonshotai/kimi-k3.1-pro, moonshotai/kimi-k3.2-flash, and deepseek/deepseek-v4.1-flash-1214. The upstream engine and its default settings are kept as they are: the fork recommends the defaults it ships (see [README](README.md#defaults-the-fork-recommends)).
+
+### Added
+
+- Cold-cache tool-result pruning: settings `prune_tokens` (default 100000), `prune_min_result_chars` (default 8000), and `prune_min_reclaim_tokens` (default 16000); module `warm_compaction/prune.py`; engine methods `would_proactively_prune(current_tokens=None)` and `prune_tool_results_only(messages, current_tokens=None, *, cold_cache=False, turn_start=None)`. The prune runs from the Hermes proactive-prune hook only when the cache is cold and the count is at or above the trigger. It stubs old tool results (Hermes `_summarize_tool_result`) with lossless host archives (`tools.results.archive_pruned_originals`, `discard_archives`), skips the last `protect_last_n` (6) rows, the running turn, `skill_view` and `skills_list`, `<persisted-output>` rows, and archive pointers, commits only at or above the minimum reclaim, re-arms above the trigger and the reclaim, invalidates the session capture, and logs `warm_compaction pruned N tool results; reclaimed ~T tokens`.
+- A `## Transcript recovery` pointer appended to every stored summary after the gate (`handoff.transcript_pointer`): session ID and the `session_search` arguments (`query`, `around_message_id`, `role_filter: user,assistant,tool`). The summary budget, ledger budget, and reserve checks count the pointer.
+- An optional `## Unverified` section in the warm handoff and the relaxed fallback, for claims, results, paths, or values that the conversation does not confirm, with the command or path that checks each one. A reply without it passes the gate. The handoff and fallback instructions ask for English headings and structural prose, verbatim user quotes in their own language, file paths instead of rewritten file content, retrieval commands instead of missing values, and `- none` in Next step when no requested action remains.
+- Advisory handoff warnings (`handoff.filling_warnings`) recorded as `quality_warnings` in `warm_last` and in the log line: placeholder-only required sections (`goal_placeholder`, `current_state_placeholder`, `next_step_placeholder`), `user_instructions_unquoted`, and `next_step_overlaps_completed`. They never reject a reply; `- none` in Next step is valid.
+- Structured refusal detail: `WarmRefusal(code, detail=...)` with a bounded, sanitized `.detail` dict (`warm.diagnostic_detail`: labels, field names, subcodes, indexes, counts; no message text, URLs, or values), reported as `refusal_detail` in the status and log line. The Responses and Anthropic Messages source checks report the failed stage and subcode, and the history checks report the changed row index, role, and counts.
+- Progress text in automatic status: when Hermes supplies token values, a pending notice is followed by `⚠ Compacting context (~N tokens; threshold N) via warm_compaction.` (or the idle variant). Without token values the host text is returned as before.
+- Detached-fork detection through `ctx.fork_origin()`: a non-empty value drops the request, an empty string is trusted as a main turn; an explicit `turn_origin` keeps its precedence and the prompt prefixes stay the fallback. `entry.py` passes `fork_origin` to the capture store.
+- One key-stamp callable per engine owner: engines or clones that share a session ID keep separate callables (bounded to 8 per session); one engine's registration does not invalidate another engine's in-flight request. Zero-epoch session entries are pruned.
+- `tests/test_wc_fork_*.py`, covering the fork's changes, and a `tests/wc_hermes_stub.py` host stand-in extended for the fork tests.
+
+### Changed
+
+- Layout: when the tail starts with an ordinary or hidden user row, `layout.build` merges the summary carrier and that row into one composite user row (`_compressed_summary`, `_compressed_summary_has_user_turn`), the shape Hermes's turn splitter unwraps. A `/steer` row, a typed user row, or a summary row stays separate (`[carrier, *rest]`). New helpers `layout.summary_live_content`, `layout.live_user_row`. The tail bound and `_db_persisted` stripping apply to the tail rows before the join.
+- Copied user messages use the user's stored display text, not the host's `api_content` scaffolding. A prepended row keeps its `name`, `display_kind`, and `api_content`, copies only the live half of a composite row, and is not prepended when the tail already keeps a newer real user row. With `copy_tokens`, the sent tokens of the prepended row are deducted from the copy budget.
+- Ledger: identical command results are deduplicated with a `(xN)` suffix (also across compactions); the kept error text is the final non-empty error line of a traceback; command text is capped at 120 characters; the command heading is `### Commands: N total, M failed` with invocation counts, including repeats; an earlier upstream `### Commands` heading is kept.
+- Fallback transcript: the newest assistant reply and the newest real user message that stay in the live tail are included as `[latest assistant reply - kept in tail]` and `[latest user message - kept in tail]` evidence; the transcript strips the plugin headers of an earlier summary carrier and uses the live half of a composite row.
+- Engine: a compression session boundary forgets the captures of both the old and the new session ID; a session reset clears the prune re-arm point; a committed prune forgets the session capture (`reason="prune"`).
+- Entry point: `register(ctx)` and the missing-API check moved to `warm_compaction/entry.py`; `warm_compaction/__init__.py` only imports them. Hermes no longer loads the folder with its context engine loader, so the `Context engine 'warm_compaction' loaded but no engine instance found` warning no longer appears.
+- `plugin.yaml`: new `prune_*` settings, and the `ledger` description now says deduplicated commands and final error lines.
+- Digest: `rows.row_digest` reads `tool_name` when a tool row has no `name` (a live row and a DB-reloaded row hash equally) and includes `reasoning` among the native fields.
+
+### Fixed
+
+- A live tool row (with `name` and `tool_name`) and its DB-reloaded form (with `tool_name` only) now produce the same digest.
+- Concurrent engines or clones that share a session ID no longer invalidate each other's in-flight capture through the key stamp.
+- An in-place rewrite of a captured row is refused as `history_changed:digest` only for the same row objects; a list of copied rows is refused as `no_capture` with detail subcode `row_identity`.
+
+### Limits
+
+- The fork keeps the upstream limits. Host-dependent fork tests skip when no importable Hermes Agent checkout is available (`HERMES_SOURCE` or `HERMES_WORKSPACE`).
+
 ## [Unreleased]
 
 ### Added

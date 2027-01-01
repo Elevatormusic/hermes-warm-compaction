@@ -56,10 +56,12 @@ class RowsTest(unittest.TestCase):
     def test_row_digest_ignores_private_keys_and_sees_calls(self):
         base = {"role": "assistant", "content": "x",
                 "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]}
-        marked = dict(base, _db_persisted=True, reasoning="hidden")
+        # Private ('_'-prefixed) keys are ignored; 'reasoning' is a checked native replay field in the fork.
+        marked = dict(base, _db_persisted=True, _private_note="hidden")
         other = dict(base, tool_calls=[{"id": "c2", "function": {"name": "f", "arguments": "{}"}}])
         self.assertEqual(row_digest(base), row_digest(marked))
         self.assertNotEqual(row_digest(base), row_digest(other))
+        self.assertNotEqual(row_digest(base), row_digest(dict(base, reasoning="hidden")))
         self.assertEqual(len(row_digest(base)), 64)
 
     def test_digest_uses_effective_content_without_string_identity(self):

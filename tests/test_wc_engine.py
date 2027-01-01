@@ -179,8 +179,14 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.post.calls[0]["headers"]["Authorization"], "Bearer k")
         self.assertEqual([row["role"] for row in new[:3]], ["user", "assistant", "user"])
         self.assertTrue(new[0]["content"].startswith(wc_hermes_stub.SUMMARY_PREFIX))
-        self.assertIn(HEADINGS_TEXT, new[1]["content"])
-        self.assertTrue(new[1]["content"].endswith(wc_hermes_stub.END_MARKER))
+        self.assertTrue(new[0]["_compressed_summary"])
+        self.assertTrue(new[0]["_compressed_summary_has_user_turn"])
+        self.assertIn(HEADINGS_TEXT, new[0]["content"])
+        from warm_compaction import layout
+        start, prepend = layout.tail_start([*rows, reply], self.engine._tail_tokens(), self.engine._prefixes())
+        self.assertIsNone(prepend)
+        self.assertEqual(new[0]["content"].split(wc_hermes_stub.END_MARKER, 1)[1].strip(), rows[start]["content"])
+        self.assertEqual(layout.summary_live_content(new[0]), rows[start]["content"])
         self.assertEqual(new[-1], reply)
         self.assertEqual((self.llm.calls, self.engine.compression_count), ([], 1))
 
@@ -192,20 +198,31 @@ class EngineTest(unittest.TestCase):
         new = engine.compress([*rows, reply, tool("c1", "file text")])
         sent = self.post.calls[0]["body"]["messages"]
         self.assertEqual([row["role"] for row in sent[-3:]], ["assistant", "tool", "user"])
+        self.assertEqual(sent[-4], {"role": "user", "content": "run the tool"})
+        self.assertEqual(sent[-3], reply)
+        self.assertEqual(sent[-2], tool("c1", "file text"))
         self.assertEqual(engine.warm_last["path"], "warm")
-        self.assertEqual([row["role"] for row in new], ["user", "assistant", "user", "assistant", "tool"])
-        self.assertEqual(new[2], {"role": "user", "content": "run the tool"})
+        from warm_compaction import layout
+        self.assertEqual([row["role"] for row in new], ["user", "assistant", "tool"])
+        self.assertTrue(new[0]["_compressed_summary"])
+        self.assertTrue(new[0]["_compressed_summary_has_user_turn"])
+        self.assertEqual(layout.summary_live_content(new[0]), "run the tool")
+        self.assertEqual(new[1]["tool_calls"][0]["function"]["name"], "read")
+        self.assertEqual(new[2]["tool_call_id"], "c1")
 
     def test_assembled_context_capture_keeps_the_warm_prefix(self):
+        from warm_compaction.rows import row_digest
         rows = [*old_turns(), user("synthetic question", api_content="[synthetic context]\n\nsynthetic question")]
         assembled = copy.deepcopy(rows)
         assembled[-1]["content"] = assembled[-1].pop("api_content")
         reply = assistant("synthetic answer")
+        self.assertEqual(row_digest(rows[-1]), row_digest(assembled[-1]))
         self.seed(assembled, reply)
-        new = self.engine.compress([*rows, reply])
+        new = self.engine.compress([*assembled, reply])
         self.assertEqual((self.engine.warm_last["path"], self.engine.warm_last["reason"]), ("warm", "accepted"))
         self.assertEqual(self.post.calls[0]["body"]["messages"][:len(rows) + 1], [SYSTEM, *wire(assembled)])
-        self.assertEqual(new[-2:], [rows[-1], reply])
+        self.assertEqual(new[-2:], [assembled[-1], reply])
+        self.assertEqual(new[-2]["content"], rows[-1]["api_content"])
         self.assertEqual(self.llm.calls, [])
 
     def test_mixed_reasoning_capture_keeps_the_warm_prefix_and_history(self):
@@ -246,7 +263,9 @@ class EngineTest(unittest.TestCase):
         new = self.engine.compress([*old_turns(), assistant("done")])
         self.assertEqual((self.engine.warm_last["path"], self.engine.warm_last["reason"]), ("fallback", "no_capture"))
         self.assertEqual(self.llm.calls[0][1]["task"], "warm_compaction")
-        self.assertIn("- goal unknown", new[1]["content"])
+        self.assertEqual(new[0]["role"], "user")
+        self.assertTrue(new[0]["_compressed_summary"])
+        self.assertIn("- goal unknown", new[0]["content"].split(wc_hermes_stub.END_MARKER, 1)[0])
         self.assertEqual(self.post.calls, [])
 
     def test_the_fallback_summarizes_only_the_removed_rows(self):
@@ -255,8 +274,16 @@ class EngineTest(unittest.TestCase):
         start, _prepend = layout.tail_start(rows, self.engine._tail_tokens(), self.engine._prefixes())
         self.engine.compress(rows)
         sent = self.llm.calls[0][0][1]["content"]
-        self.assertIn(rows[start - 1]["content"][:20], sent)
-        self.assertNotIn("done", sent.split("\n"))
+        # Tail rows stay in their labelled "- kept in tail" evidence sections, not in the [role] entries to summarize.
+        self.assertIn("[latest assistant reply - kept in tail]\ndone", sent)
+        folded = [block for block in sent.split("\n\n")
+                  if block.split("\n", 1)[0] in ("[user]", "[assistant]")]
+        self.assertTrue(folded)
+        self.assertIn(f"[assistant]\n{rows[start - 1]['content']}", folded)
+        removed_heads = {row["content"][:20] for row in rows[:start]}
+        for block in folded:
+            self.assertIn(block.split("\n", 1)[1][:20], removed_heads)
+        self.assertNotIn("done", "\n\n".join(folded))
         self.assertNotIn(rows[-2]["content"][:20], sent)
 
     def test_request_refusals_reach_fallback_or_abort_without_private_data(self):
@@ -276,6 +303,10 @@ class EngineTest(unittest.TestCase):
                     engine = self.make(tail_tokens=10)
                     engine.update_model(model=ROUTE[0], context_length=200_000, base_url=ROUTE[1], api_key=private,
                                         provider="custom", api_mode=ROUTE[2])
+                    # This session has one live engine: do not let the setUp or earlier subtest engines'
+                    # stamps supply another key's stamp at pre_api_request.
+                    self.store._stamps.pop("s1", None)
+                    self.store.set_stamp("s1", engine._key_stamp)
                     self.store.on_pre_api_request(api_request_id="r1", session_id="s1", conversation_history=rows,
                                                   model=ROUTE[0], base_url=ROUTE[1], api_mode=ROUTE[2])
                     calls = []
@@ -769,9 +800,14 @@ class EngineTest(unittest.TestCase):
         new = engine.compress(rows)
         self.assertEqual(engine.warm_last["path"], "fallback")
         self.assertNotIn("MID-REQ", json.dumps([call[0] for call in self.llm.calls]))
-        prepended = next(row for row in new if str(row.get("content")).startswith("BIG start"))
-        self.assertNotIn("MID-REQ", prepended["content"])
-        self.assertTrue(any("MID-REQ" in str(row.get("content")) for row in new if row.get("_compressed_summary")))
+        from warm_compaction import layout
+        prepended = layout.summary_live_content(new[0])
+        self.assertTrue(new[0].get("_compressed_summary_has_user_turn"))
+        self.assertIsInstance(prepended, str)
+        self.assertTrue(prepended.startswith("BIG start"))
+        self.assertNotIn("MID-REQ", prepended)
+        summary = new[0]["content"].split(wc_hermes_stub.END_MARKER, 1)[0]
+        self.assertIn("MID-REQ", summary)
 
     def test_the_quote_after_a_fallback_summary_stays_in_the_summary_budget(self):
         # A fallback summary near the reserve: the quote of the cut request takes only what is left, so the tail
@@ -786,7 +822,9 @@ class EngineTest(unittest.TestCase):
                             provider="custom", api_mode=ROUTE[2])
         new = engine.compress(rows)
         self.assertEqual(engine.warm_last["path"], "fallback")
-        summary = next(row["content"] for row in new if row.get("_compressed_summary") and row["role"] == "assistant")
+        self.assertTrue(new[0].get("_compressed_summary"))
+        summary = new[0]["content"].split(wc_hermes_stub.END_MARKER, 1)[0] + wc_hermes_stub.END_MARKER
+        self.assertIn("MID-REQ", summary)
         self.assertLessEqual(estimate_tokens(summary), SUMMARY_RESERVE + 100)
 
     def test_a_window_change_before_the_result_is_used_discards_it(self):
@@ -809,6 +847,8 @@ class EngineTest(unittest.TestCase):
 
     def callable_key_engine(self, keys):
         # Hermes can give the key as a function (a token that refreshes or rotates).
+        # One live engine owns this session: drop the setUp engine's stamp registration for "s1".
+        self.store._stamps.pop("s1", None)
         engine = self.engine_class(store=self.store, llm=self.llm, post=self.post)
         engine.on_session_start("s1", platform="cli")
         engine.update_model(model=ROUTE[0], context_length=200_000, base_url=ROUTE[1], api_key=lambda: keys[0],
@@ -1662,22 +1702,30 @@ class EngineTest(unittest.TestCase):
         engine.update_model(model=ROUTE[0], context_length=64_000, base_url=ROUTE[1], api_key="k",
                             provider="custom", api_mode=ROUTE[2])
         new = engine.compress(rows, current_tokens=estimate_tokens(rows) + 1_000)
-        prepended = next(row for row in new if str(row.get("content")).startswith("BIG start"))
-        self.assertIn(MIDDLE_MARK, prepended["content"])
-        self.assertTrue(prepended["content"].endswith(" big end"))
+        from warm_compaction import layout
+        self.assertTrue(new[0].get("_compressed_summary_has_user_turn"))
+        prepended = layout.summary_live_content(new[0])
+        self.assertIsInstance(prepended, str)
+        self.assertTrue(prepended.startswith("BIG start"))
+        self.assertIn(MIDDLE_MARK, prepended)
+        self.assertTrue(prepended.endswith(" big end"))
         self.assertLessEqual(estimate_tokens(new) + 1_000, min(engine.threshold_tokens, 64_000 - DEFAULT_RESERVE))
 
     def test_an_unknown_overhead_cuts_the_prepended_row_to_its_minimum(self):
         from warm_compaction.layout import MIN_COPY_CHARS
+        from warm_compaction import layout
         rows = [*old_turns(4), user("BIG start " + "q" * 40_000 + " big end"),
                 assistant("", [("c1", "read", "{}")]), tool("c1", "r1"), assistant("done")]
         engine = self.make(threshold=0.95, tail_tokens=2_000)
         engine.update_model(model=ROUTE[0], context_length=64_000, base_url=ROUTE[1], api_key="k",
                             provider="custom", api_mode=ROUTE[2])
         new = engine.compress(rows, current_tokens=None)
-        prepended = next(row for row in new if str(row.get("content")).startswith("BIG start"))
-        self.assertLessEqual(len(prepended["content"]), MIN_COPY_CHARS)
-        self.assertTrue(prepended["content"].endswith(" big end"))
+        self.assertTrue(new[0].get("_compressed_summary_has_user_turn"))
+        prepended = layout.summary_live_content(new[0])
+        self.assertIsInstance(prepended, str)
+        self.assertTrue(prepended.startswith("BIG start"))
+        self.assertLessEqual(len(prepended), MIN_COPY_CHARS)
+        self.assertTrue(prepended.endswith(" big end"))
 
     def test_without_a_capture_the_copies_leave_room_for_the_system_prompt_and_tools(self):
         # After a restart there is no capture. The system prompt and the tool schemas still take their space.
@@ -1746,7 +1794,8 @@ class EngineTest(unittest.TestCase):
         new = engine.compress(history)
         self.assertEqual(history, original)
         self.assertEqual(engine.warm_last["path"], "fallback")
-        summary = next(row["content"] for row in new if row.get("_compressed_summary") and row["role"] == "assistant")
+        self.assertTrue(new[0].get("_compressed_summary"))
+        summary = new[0]["content"].split(wc_hermes_stub.END_MARKER, 1)[0]
         self.assertIn("## Current state\n- progress unknown", summary)
         self.assertNotIn(state, summary)
         self.assertEqual(len(self.llm.calls), 1)
@@ -1967,8 +2016,12 @@ class EngineTest(unittest.TestCase):
                             provider="custom", api_mode=ROUTE[2])
         new = engine.compress(rows)
         self.assertEqual(engine.warm_last["path"], "ledger")
-        prepended = next(row for row in new if str(row.get("content")).startswith("BIG start"))
-        self.assertNotIn("MID-REQ", prepended["content"])
+        from warm_compaction import layout
+        self.assertTrue(new[0].get("_compressed_summary_has_user_turn"))
+        prepended = layout.summary_live_content(new[0])
+        self.assertIsInstance(prepended, str)
+        self.assertTrue(prepended.startswith("BIG start"))
+        self.assertNotIn("MID-REQ", prepended)
         self.assertIn("MID-REQ", self.summary_text(new))
         self.assertLess(sum(estimate_tokens(str(row.get("content"))) for row in new), 64_000 * 0.95)
 
@@ -2258,7 +2311,9 @@ class EngineTest(unittest.TestCase):
                             provider="custom", api_mode=ROUTE[2])
         new = engine.compress([*rows, reply, tool("c1", "t" * 400_000)])
         self.assertEqual(engine.warm_last["path"], "fallback")
-        self.assertTrue(any(row.get("role") == "user" and row.get("content") == request for row in new))
+        from warm_compaction import layout
+        self.assertTrue(new[0].get("_compressed_summary_has_user_turn"))
+        self.assertEqual(layout.summary_live_content(new[0]), request)
 
     def test_unsent_reasoning_does_not_reach_the_fallback_model(self):
         # The route does not send reasoning: the auxiliary model must not get the private reasoning of a cut row.
@@ -2400,7 +2455,8 @@ class SettingsTest(unittest.TestCase):
     def test_valid_values(self):
         values = {"threshold": 0.6, "tail_tokens": 12_000, "user_copy_chars": 0, "warm": False,
                   "summary_words": 1200, "warm_providers": "opencode-go,commandcode", "ledger": False,
-                  "fallback_format": "quoted", "ledger_on_failure": False, "timeout_s": 900.0}
+                  "fallback_format": "quoted", "ledger_on_failure": False, "timeout_s": 900.0,
+                  "prune_tokens": 100_000, "prune_min_result_chars": 8_000, "prune_min_reclaim_tokens": 16_000}
         self.assertEqual(self.module.read_settings(lambda key, default: values.get(key, default)), values)
 
     def test_invalid_values_use_the_defaults_with_a_warning(self):

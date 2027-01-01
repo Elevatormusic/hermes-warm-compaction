@@ -50,3 +50,7 @@ Run the provider integration check with an isolated Hermes dependency interprete
 Use `--dependency-path <dependency-folder>` if the native API dependencies are in a separate folder. The [property tests](../tests/property/test_native_properties.py) generate synthetic native records and request options for local checks. Branch coverage reports show untested plugin paths without imposing a percentage gate.
 
 The [contribution guide](../CONTRIBUTING.md#run-the-checks) gives the full regression checks.
+
+## Refusal detail (fork)
+
+In this fork, a refused warm request carries a bounded structural detail in `refusal_detail` (status and log line): `stage`, `subcode`, field names, row indexes, and counts. It never contains message text, URLs, or values. For `codex_responses` and `anthropic_messages`, the source, native-normalization, and build checks report which step refused; for example, a source row with an unexpected field reports `source_transform_unsupported` with the field name, and a changed history reports `history_changed` with the row index and role. A refusal code alone still does not prove who changed the rows; the detail names the failed check, not the cause. See [Fork changes](../README.md#fork-changes).

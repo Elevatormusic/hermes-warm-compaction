@@ -41,7 +41,7 @@ class SplitHistoryTest(unittest.TestCase):
         reply = assistant("", [("c1", "read", "{}")])
         capture = capture_for(rows, reply)
         cases = {
-            "history_changed:digest": [user("u1"), assistant("other"), user("u2"), reply, tool("c1", "r")],
+            "history_changed:digest": [rows[0], assistant("other"), rows[2], reply, tool("c1", "r")],
             "history_changed:reply_missing": rows,
             "history_changed:capture_ahead": rows[:-1],
             "history_changed:reply": [*rows, assistant("", [("c9", "read", "{}")]), tool("c9", "r")],
@@ -87,6 +87,7 @@ class RepeatedCallIdTest(unittest.TestCase):
 
 class ApiContentHistoryTest(unittest.TestCase):
     def test_assembled_capture_matches_stored_context(self):
+        from warm_compaction.rows import row_digest
         rows = [user("synthetic question", api_content="[synthetic context]\n\nsynthetic question"),
                 assistant("display reply", api_content="synthetic sent reply"), user("next question")]
         assembled = copy.deepcopy(rows)
@@ -94,7 +95,13 @@ class ApiContentHistoryTest(unittest.TestCase):
             if "api_content" in row:
                 row["content"] = row.pop("api_content")
         reply = assistant("synthetic answer")
-        capture = capture_for(assembled, reply)
+        capture = capture_for(rows, reply)
+        # Move api_content into content on the same live row objects (identity preserved, digest unchanged).
+        for row in rows:
+            if "api_content" in row:
+                row["content"] = row.pop("api_content")
+        self.assertEqual(rows, assembled)
+        self.assertEqual(capture["digests"], [row_digest(row) for row in assembled])
         self.assertEqual(split_history(capture, [*rows, reply]), ([reply], []))
 
     def test_the_reply_matches_by_its_api_content(self):
@@ -325,12 +332,15 @@ class BuildRequestTest(unittest.TestCase):
     def test_refuses_a_rewritten_row_with_the_same_shape(self):
         capture = self._tool_round()
         capture["body"]["messages"][-1]["content"] = "A different request."
-        rewritten = self._tool_round()
+        rewritten = capture_for(self.rows, self.reply)
         rewritten["body"]["messages"][-3]["tool_calls"][0]["function"]["arguments"] = "{\"path\":\"other\"}"
-        for changed in (capture, rewritten):
-            with self.subTest(), self.assertRaises(WarmRefusal) as caught:
+        for changed, subcode, hist_index in ((capture, "content", 3), (rewritten, "arguments", 1)):
+            with self.subTest(subcode=subcode), self.assertRaises(WarmRefusal) as caught:
                 self.build(changed)
             self.assertEqual(caught.exception.code, "source_transform_unsupported")
+            self.assertEqual(caught.exception.detail.get("stage"), "row_match")
+            self.assertEqual(caught.exception.detail.get("subcode"), subcode)
+            self.assertEqual(caught.exception.detail.get("hist_index"), hist_index)
 
     def test_refuses_a_changed_tool_call_type(self):
         # The same keys with another type value: the provider reads another kind of call than the stored one.

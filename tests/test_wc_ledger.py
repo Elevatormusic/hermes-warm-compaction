@@ -36,12 +36,20 @@ SESSION = [
 
 
 class LedgerTest(unittest.TestCase):
-    def test_commands_keep_the_exit_code_and_the_first_error_line(self):
+    def test_commands_keep_the_exit_code_and_the_last_error_line(self):
         text = ledger.build(SESSION, PREFIXES)
-        self.assertIn("- `pytest tests/test_dates.py -q`: exit 1; FAILED tests/test_dates.py::test_parse_dates - "
-                      "ValueError: unconverted data remains: Z", text)
+        # The last error-matching output line is kept (here pytest's summary line follows the FAILED line).
+        self.assertIn("- `pytest tests/test_dates.py -q`: exit 1; 1 failed, 1 passed", text)
+        self.assertNotIn("FAILED tests/test_dates.py::test_parse_dates", text)
         self.assertIn("- `pytest tests/test_dates.py -q`: exit 0", text)
         self.assertLess(text.index("exit 1"), text.index("exit 0"))
+        self.assertIn("### Commands: 2 total, 1 failed", text)
+        # An indented traceback keeps only its final error line, not the traceback or file frames.
+        tb = "Traceback (most recent call last):\n  File \"bad.py\", line 1\nValueError: final detail"
+        traceback_text = ledger.build([terminal("tb1", "python bad.py"), result("tb1", tb, exit_code=1)], PREFIXES)
+        self.assertIn("- `python bad.py`: exit 1; ValueError: final detail", traceback_text)
+        self.assertNotIn("Traceback", traceback_text)
+        self.assertNotIn('File "bad.py"', traceback_text)
 
     def test_changed_files_are_listed_and_reads_are_not(self):
         text = ledger.build(SESSION, PREFIXES)
@@ -128,7 +136,35 @@ class LedgerTest(unittest.TestCase):
         self.assertIn("- out.txt: written", text)
 
     def test_a_budget_below_the_heading_gives_no_block(self):
-        self.assertEqual(ledger.build(SESSION, PREFIXES, max_tokens=5), "")
+        # When everything in the ledger is droppable (exit 0 commands / files), a budget below the heading
+        # leaves no block.
+        ok_only = [terminal("ok1", "ls"), result("ok1", "file.txt", exit_code=0)]
+        self.assertEqual(ledger.build(ok_only, PREFIXES, max_tokens=5), "")
+        # Nonzero exits are never dropped to fit: SESSION keeps its failed command even at max_tokens=5,
+        # while the exit 0 command and file rows are dropped first.
+        kept = ledger.build(SESSION, PREFIXES, max_tokens=5)
+        self.assertIn("- `pytest tests/test_dates.py -q`: exit 1; 1 failed, 1 passed", kept)
+        self.assertNotIn("exit 0", kept)
+        self.assertNotIn(ledger.FILES_HEADING, kept)
+        self.assertIn("### Commands: 1 total, 1 failed", kept)
+
+    def test_identical_commands_share_a_repeat_count_across_legacy_and_new_headings(self):
+        repeated = [terminal("f1", "python same.py"), result("f1", "Error: same failure", exit_code=1),
+                    terminal("f2", "python same.py"), result("f2", "Error: same failure", exit_code=1)]
+        text = ledger.build(repeated, PREFIXES)
+        lines = [line for line in text.splitlines() if line.startswith("- `python same.py`")]
+        self.assertEqual(lines, ["- `python same.py`: exit 1; Error: same failure (x2)"])
+        self.assertIn("### Commands: 2 total, 2 failed", text)
+        # A prior summary with a legacy bare '### Commands' heading is still parsed; its command and a new
+        # identical command share one repeat count and are re-rendered under the counted heading.
+        previous = ledger.build(repeated[:2], PREFIXES)
+        legacy = previous.replace("### Commands: 1 total, 1 failed", ledger.COMMANDS_HEADING)
+        self.assertIn("\n" + ledger.COMMANDS_HEADING + "\n", legacy)
+        later = [{"role": "user", "content": legacy, "_compressed_summary": True}, *repeated[:2]]
+        merged = ledger.build(later, PREFIXES)
+        self.assertIn("- `python same.py`: exit 1; Error: same failure (x2)", merged)
+        self.assertNotIn("(x3)", merged)
+        self.assertIn("### Commands: 2 total, 2 failed", merged)
 
     def test_a_later_compaction_keeps_the_ledger_of_the_earlier_summary(self):
         first = ledger.build(SESSION, PREFIXES)
@@ -140,7 +176,9 @@ class LedgerTest(unittest.TestCase):
                                                              "new_string": "c"}))]),
                  tool("z2", json.dumps({"success": True}))]
         text = ledger.build(later, PREFIXES)
-        self.assertIn("exit 1; FAILED tests/test_dates.py::test_parse_dates", text)
+        self.assertIn("- `pytest tests/test_dates.py -q`: exit 1; 1 failed, 1 passed", text)
+        self.assertIn("- `pytest tests/test_dates.py -q`: exit 0", text)
+        self.assertIn("### Commands: 3 total, 2 failed", text)
         self.assertIn("- `pytest -q`: exit 1; FAILED tests/test_api.py::test_timeout", text)
         files = text.split(ledger.FILES_HEADING, 1)[1].splitlines()
         self.assertEqual([line for line in files if line], ["- CHANGELOG.md: written", "- src/dates.py: changed"])

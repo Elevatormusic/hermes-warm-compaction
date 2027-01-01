@@ -130,8 +130,66 @@ def is_summary(row: Any, prefixes: Iterable[str]) -> bool:
     return False
 
 
+_SUMMARY_END_LINE = re.compile(r"(?m)^--- END OF CONTEXT SUMMARY[^\n]*(?:\n|$)")
+
+
+def _content_after_summary(content: Any) -> Any | None:
+    """Return only the live payload after the summary's complete end-marker line."""
+    if isinstance(content, str):
+        match = _SUMMARY_END_LINE.search(content)
+        return content[match.end():].lstrip() if match else None
+    if not isinstance(content, list):
+        return None
+    for index, part in enumerate(content):
+        text = part if isinstance(part, str) else part.get("text") if isinstance(part, dict) else None
+        if not isinstance(text, str):
+            continue
+        match = _SUMMARY_END_LINE.search(text)
+        if not match:
+            continue
+        remainder = text[match.end():].lstrip()
+        first: Any = remainder
+        if isinstance(part, dict):
+            first = copy.deepcopy(part)
+            first["text"] = remainder
+        return ([first] if remainder else []) + copy.deepcopy(content[index + 1:])
+    return None
+
+
+def summary_live_content(row: Any) -> Any | None:
+    """Expose a real user payload joined to a summary carrier, or None for a summary-only row.
+
+    Hermes only unwraps ordinary/hidden composite carriers. In particular, a typed /steer row must stay separate
+    or it would lose its steering semantics.
+    """
+    if not isinstance(row, dict) or row.get("role") != "user" or not row.get("_compressed_summary"):
+        return None
+    if row.get("display_kind") not in (None, "hidden"):
+        return None
+    return _content_after_summary(row.get("content"))
+
+
+def live_user_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Copy a user row without its summary carrier, preserving the live turn's durable identity."""
+    out = copy.deepcopy(row)
+    live = summary_live_content(row)
+    if live is None:
+        return out
+    out["content"] = live
+    sidecar = _content_after_summary(out.get("api_content"))
+    if sidecar is not None:
+        out["api_content"] = sidecar
+    else:
+        out.pop("api_content", None)
+    out.pop("_compressed_summary", None)
+    out.pop("_compressed_summary_has_user_turn", None)
+    if out.get("display_kind") == "hidden":
+        out.pop("display_kind", None)
+    return out
+
+
 def is_real_user(row: Any, prefixes: Iterable[str]) -> bool:
-    """Return True for a user row that a person wrote. Scaffolding rows and summaries are not real."""
+    """Return True for a user row that a person wrote, including the live half of a summary carrier."""
     if not isinstance(row, dict) or row.get("role") != "user":
         return False
     for key, value in row.items():
@@ -139,12 +197,14 @@ def is_real_user(row: Any, prefixes: Iterable[str]) -> bool:
             return False
     if any(row.get(flag) for flag in SYNTHETIC_FLAGS):
         return False
-    if row.get("display_kind") and row.get("display_kind") != STEER_KIND:
+    live = summary_live_content(row)
+    kind = row.get("display_kind")
+    if kind and kind != STEER_KIND and not (kind == "hidden" and live is not None):
         return False
-    text = visible_text(row.get("content")).strip()
+    text = visible_text(row.get("content") if live is None else live).strip()
     if not text or text in nudge_texts() or any(template.fullmatch(text) for template in SYNTHETIC_TEMPLATES):
         return False
-    return not is_summary(row, prefixes)
+    return not is_summary(row, prefixes) or live is not None
 
 
 def units(messages: list) -> list[tuple[int, int]]:
@@ -194,14 +254,16 @@ def tail_start(messages: list, tail_tokens: int, prefixes: Iterable[str],
             start = span_start
     if not needs_copy(start):
         return start, None
+    if any(is_real_user(row, prefixes) for row in messages[start:]):
+        # A newer request already survives verbatim in the tail. Replaying an older one before it would invert
+        # their priority and remove the older request from the copied-user budget for no benefit.
+        return start, None
     latest = before[start]
     if latest is None:
         return start, None
-    prepend = {"role": "user", "content": copy.deepcopy(latest["content"])}
-    for key in ("name", "api_content"):
-        if latest.get(key):
-            prepend[key] = copy.deepcopy(latest[key])
-    return start, prepend
+    # Preserve the durable identity and steering metadata: this is a fresh transcript copy of the same user row,
+    # not a newly authored request. If the row also carries a summary, only its live user half is copied forward.
+    return start, live_user_row(latest)
 
 
 # Between two copied messages in the summary row.
@@ -212,7 +274,8 @@ def copied_user_messages(messages: list, total_chars: int, prefixes: Iterable[st
                          max_tokens: int | None = None) -> list[str]:
     """Return the newest real user messages that fit in total_chars and in max_tokens (estimated), each cut
     to COPY_EACH characters (its start and its end). The oldest copy that does not fit is cut to the remaining
-    budget. Each copy is the text that Hermes sent (api_content when the row has it). The token limit counts
+    budget. Each copy is the user's display text, verbatim apart from the stated cuts; api_content can contain
+    host-only scaffolding and is never substituted for what the person wrote. The token limit counts
     the quoted form and keeps dense text, such as CJK text, inside the window."""
     prefixes = tuple(prefixes)
     chosen: list[str] = []
@@ -220,7 +283,8 @@ def copied_user_messages(messages: list, total_chars: int, prefixes: Iterable[st
     for row in reversed(messages):
         if not is_real_user(row, prefixes):
             continue
-        text = cut_middle(visible_text(api_content(row)).strip(), COPY_EACH)
+        live = summary_live_content(row)
+        text = cut_middle(visible_text(attr(row, "content") if live is None else live).strip(), COPY_EACH)
         # With the separator in front of it (summary_body joins the quotes with a blank line).
         cost = estimate_tokens(COPY_SEPARATOR + quote(text))
         if used + len(text) > total_chars or (max_tokens is not None and tokens + cost > max_tokens):
@@ -483,6 +547,15 @@ def bound_tail(rows: list, tokens: int, removed: list | None = None, policy: Sen
             removed.append(part)
     return rows
 
+def _join_summary_and_live(prefix: str, content: Any) -> Any:
+    """Join summary and live user content in the legacy shape understood by Hermes's turn splitter."""
+    if isinstance(content, str):
+        return f"{prefix}\n\n{content}"
+    if isinstance(content, list):
+        return [prefix + "\n\n", *copy.deepcopy(content)]
+    return [prefix + "\n\n", copy.deepcopy(content)]
+
+
 def build(messages: list, summary_text: str, *, start: int, prepend: dict[str, Any] | None, copy_chars: int,
           header_prefix: str, prefixes: Iterable[str], end_marker: str,
           marker: str = "_db_persisted", copy_tokens: int | None = None, tail_tokens: int | None = None,
@@ -507,11 +580,19 @@ def build(messages: list, summary_text: str, *, start: int, prepend: dict[str, A
     tail = [_tail_row(row, marker) for row in messages[start:]]
     if tail_tokens is not None:
         tail = bound_tail(tail, tail_tokens, policy=policy)
-    rest = ([copy.deepcopy(prepend)] if prepend else []) + tail
-    if attr(rest[0], "role") != "user":
-        return [{"role": "user", "content": f"{header}\n\n{body}", "_compressed_summary": True}, *rest]
-    return [
-        {"role": "user", "content": header, "_compressed_summary": True},
-        {"role": "assistant", "content": body, "_compressed_summary": True},
-        *rest,
-    ]
+    rest = [_tail_row(row, marker) for row in ([prepend] if prepend else []) + tail]
+    carrier = {"role": "user", "content": f"{header}\n\n{body}", "_compressed_summary": True}
+    if not rest or attr(rest[0], "role") != "user":
+        return [carrier, *rest]
+    first = rest[0]
+    # An assistant summary row blocks Hermes's just-delivered-reply rescue. Use its native composite user carrier
+    # when the live row is ordinary; /steer and an existing summary stay separate so their semantics are preserved.
+    if is_summary(first, prefixes) or first.get("display_kind") not in (None, "hidden"):
+        return [carrier, *rest]
+    merged = copy.deepcopy(first)
+    merged["content"] = _join_summary_and_live(carrier["content"], first.get("content"))
+    if first.get("api_content"):
+        merged["api_content"] = _join_summary_and_live(carrier["content"], first["api_content"])
+    merged["_compressed_summary"] = True
+    merged["_compressed_summary_has_user_turn"] = True
+    return [merged, *rest[1:]]

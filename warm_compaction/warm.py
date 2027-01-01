@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import copy
 import json
+import re
 import ssl
 import time
 import urllib.error
@@ -36,11 +37,58 @@ Post = Callable[[str, bytes, dict, float], tuple]
 
 
 class WarmRefusal(Exception):
-    """The warm request cannot run. The first argument is the refusal code."""
+    """The warm request cannot run. The first argument is the stable refusal code."""
+
+    def __init__(self, code: str, *, detail: dict[str, Any] | None = None) -> None:
+        self.detail = diagnostic_detail(detail)
+        super().__init__(code)
 
     @property
     def code(self) -> str:
         return str(self.args[0]) if self.args else "unknown"
+
+
+_DETAIL_LABEL_KEYS = frozenset({
+    "stage", "subcode", "field", "row_role", "wire_role", "got_role", "want_role",
+    "want_item_type", "got_item_type", "got_type", "want_type", "role", "item_type", "block_type",
+})
+_DETAIL_LIST_KEYS = frozenset({
+    "fields", "diff_fields", "got_types", "want_types", "extra_fields",
+    "missing_fields", "replay_fields", "keys",
+})
+
+
+def _safe_label(value: object) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > 80 or "://" in value:
+        return None
+    return value if re.fullmatch(r"[A-Za-z0-9_.:<>()\[\]/-]+", value) else None
+
+
+def diagnostic_detail(detail: dict | None) -> dict:
+    """Keep bounded structural metadata; never message or request content."""
+    if not isinstance(detail, dict):
+        return {}
+    out: dict[str, object] = {}
+    for key, value in list(detail.items())[:32]:
+        if key in _DETAIL_LABEL_KEYS:
+            label = _safe_label(value)
+            if label is not None:
+                candidate = {**out, key: label}
+        elif key in _DETAIL_LIST_KEYS and isinstance(value, (list, tuple, set, frozenset)):
+            labels = [label for item in list(value)[:24] if (label := _safe_label(item)) is not None]
+            candidate = {**out, key: labels}
+        elif isinstance(value, (bool, int)) and not isinstance(value, float):
+            candidate = {**out, key: value}
+        else:
+            continue
+        if len(compact_json(candidate)) > 1400:
+            break
+        out = candidate
+    return out
+
+
+class Malformed(Exception):
+    """A response row cannot be represented safely as conversation history."""
 
 
 def _matches_reply(row: Any, reply: dict[str, Any]) -> bool:
@@ -57,9 +105,25 @@ def split_history(capture: dict[str, Any], messages: list) -> tuple[list, list]:
     digests = capture["digests"]
     count = len(digests)
     if len(messages) < count:
-        raise WarmRefusal("history_changed:capture_ahead")
-    if [row_digest(row) for row in messages[:count]] != digests:
-        raise WarmRefusal("history_changed:digest")
+        raise WarmRefusal("history_changed:capture_ahead", detail={
+            "stage": "history", "subcode": "capture_ahead", "hist_count": len(messages), "wire_count": count,
+        })
+    if count:
+        anchor = capture.get("anchor")
+        anchored = (
+            isinstance(anchor, (list, tuple)) and len(anchor) == 2
+            and id(messages[0]) == anchor[0] and id(messages[count - 1]) == anchor[1]
+        )
+        if not anchored:
+            raise WarmRefusal("no_capture", detail={
+                "stage": "history", "subcode": "row_identity", "hist_count": len(messages), "wire_count": count,
+            })
+    for index, (row, expected) in enumerate(zip(messages[:count], digests)):
+        if row_digest(row) != expected:
+            raise WarmRefusal("history_changed:digest", detail={
+                "stage": "history", "subcode": "digest", "hist_index": index,
+                "row_role": attr(row, "role") or "other", "hist_count": len(messages), "wire_count": count,
+            })
     if len(messages) == count:
         raise WarmRefusal("history_changed:reply_missing")
     rest = messages[count:]
@@ -191,19 +255,92 @@ def _same_replay_fields(wire: Any, expected: dict[str, Any]) -> bool:
         call.get("extra_content") for call in expected.get("tool_calls") or []]
 
 
+def _row_difference(wire: Any, row: Any) -> dict[str, Any]:
+    """Describe only structure and lengths when a captured row differs."""
+    detail: dict[str, Any] = {
+        "stage": "row_match", "row_role": attr(row, "role") or "other",
+        "wire_role": attr(wire, "role") or "other",
+    }
+    if _shape(wire) != _shape(row):
+        detail.update(subcode="shape", got_tool_calls=len(tool_calls_of(wire)),
+                      want_tool_calls=len(tool_calls_of(row)))
+        return detail
+    name = attr(wire, "name")
+    if name != attr(row, "name") and not (name is None and attr(row, "role") == "tool"):
+        detail.update(subcode="name", field="name", got_type=type(name).__name__,
+                      want_type=type(attr(row, "name")).__name__)
+        return detail
+    sent_content, stored_content = attr(wire, "content"), api_content(row)
+    sent_runs, sent_media = _parts(sent_content)
+    stored_runs, stored_media = _parts(stored_content)
+    same_text = all(stored == sent for stored, sent in zip(stored_runs, sent_runs))
+    trailing_removed = (isinstance(sent_content, str) and isinstance(stored_content, str)
+                        and sent_content == stored_content.rstrip())
+    if sent_media != stored_media or not (same_text or trailing_removed):
+        detail.update(
+            subcode="content", got_len=len(sent_content) if isinstance(sent_content, str) else len(sent_runs),
+            want_len=len(stored_content) if isinstance(stored_content, str) else len(stored_runs),
+            media_equal=sent_media == stored_media,
+            leading_ws_only=(isinstance(sent_content, str) and isinstance(stored_content, str)
+                             and sent_content == stored_content.strip() and sent_content != stored_content.rstrip()),
+        )
+        return detail
+    detail["subcode"] = "arguments"
+    for index, (sent_call, stored_call) in enumerate(zip(tool_calls_of(wire), tool_calls_of(row))):
+        if _arguments(sent_call[2]) != _arguments(stored_call[2]):
+            detail["tool_call_index"] = index
+            break
+    return detail
+
+
+def _extra_field_names(wire: Any, expected: dict[str, Any]) -> list[str]:
+    if not isinstance(wire, dict):
+        return []
+    fields = set(wire) - set(expected) - TRANSPORT_FIELDS
+    for call, want in zip(wire.get("tool_calls") or [], expected.get("tool_calls") or []):
+        if isinstance(call, dict):
+            fields.update(f"tool_calls.{key}" for key in set(call) - set(want))
+            if isinstance(call.get("function"), dict):
+                fields.update(f"tool_calls.function.{key}" for key in
+                              set(call["function"]) - set(want.get("function") or {}))
+            if "type" in call and call["type"] != want.get("type"):
+                fields.add("tool_calls.type")
+    return sorted(fields)
+
+
+def _replay_field_names(wire: Any, expected: dict[str, Any]) -> list[str]:
+    fields = [key for key in ("reasoning_content", "reasoning_details")
+              if attr(wire, key) != expected.get(key)]
+    if [attr(call, "extra_content") for call in attr(wire, "tool_calls") or []] != [
+            call.get("extra_content") for call in expected.get("tool_calls") or []]:
+        fields.append("tool_calls.extra_content")
+    return fields
+
+
 def check_source(body: dict[str, Any], history_rows: list, base_url: Any = None,
                  native_type: str | None = None) -> None:
     """Refuse a request whose messages are not system rows followed by the stored rows. A row that a hook or
     a middleware rewrote would make the handoff summarize text that is not in the history it replaces."""
     sent = body["messages"]
     offset = len(sent) - len(history_rows)
-    if offset < 0 or any(attr(row, "role") not in SYSTEM_ROLES for row in sent[:offset]):
-        raise WarmRefusal("source_transform_unsupported")
-    if not all(_same_row(wire, row) for wire, row in zip(sent[offset:], history_rows)):
-        raise WarmRefusal("source_transform_unsupported")
+    if offset < 0:
+        raise WarmRefusal("source_transform_unsupported", detail={
+            "stage": "prefix", "subcode": "missing_history", "wire_count": len(sent), "hist_count": len(history_rows),
+        })
+    for wire_index, wire in enumerate(sent[:offset]):
+        if attr(wire, "role") not in SYSTEM_ROLES:
+            raise WarmRefusal("source_transform_unsupported", detail={
+                "stage": "prefix", "subcode": "non_system_prefix", "wire_index": wire_index,
+                "wire_role": attr(wire, "role") or "other", "wire_count": len(sent), "hist_count": len(history_rows),
+            })
+    for hist_index, (wire, row) in enumerate(zip(sent[offset:], history_rows)):
+        if not _same_row(wire, row):
+            raise WarmRefusal("source_transform_unsupported", detail={
+                **_row_difference(wire, row), "hist_index": hist_index, "wire_index": offset + hist_index,
+            })
     # The replayed fields follow the captured request only: the new rows do not change what Hermes sent.
     echo = needs_reasoning_echo(body, [])
-    for wire, row in zip(sent[offset:], history_rows):
+    for hist_index, (wire, row) in enumerate(zip(sent[offset:], history_rows)):
         want = wire_row(row, echo, body.get("model"), base_url, native_type)
         # Hermes d4d2ab7b can send stored reasoning on local Chat Completions routes.
         # Accept this field only when the sent assistant text equals the stored text.
@@ -216,8 +353,20 @@ def check_source(body: dict[str, Any], history_rows: list, base_url: Any = None,
         if (attr(wire, "reasoning_content") is None and attr(row, "reasoning_content") is None
                 and reasoning is None):
             want.pop("reasoning_content", None)
-        if not (_same_replay_fields(wire, want) and _no_extra_fields(wire, want)):
-            raise WarmRefusal("source_transform_unsupported")
+        replay_fields = _replay_field_names(wire, want)
+        if replay_fields:
+            raise WarmRefusal("source_transform_unsupported", detail={
+                "stage": "replay_fields", "subcode": "replay_fields", "hist_index": hist_index,
+                "wire_index": offset + hist_index, "row_role": attr(row, "role") or "other",
+                "replay_fields": replay_fields,
+            })
+        extra_fields = _extra_field_names(wire, want)
+        if extra_fields:
+            raise WarmRefusal("source_transform_unsupported", detail={
+                "stage": "extra_fields", "subcode": "extra_fields", "hist_index": hist_index,
+                "wire_index": offset + hist_index, "row_role": attr(row, "role") or "other",
+                "fields": extra_fields,
+            })
 
 
 def needs_reasoning_echo(body: dict[str, Any], rows: list) -> bool:
