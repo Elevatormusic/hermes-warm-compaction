@@ -11,6 +11,8 @@ provides_hooks:
   - post_api_request
   - on_session_finalize
   - on_session_reset
+provides_middleware:
+  - llm_execution
 config_schema:
   threshold:
     type: float

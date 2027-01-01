@@ -128,7 +128,7 @@ def check_warm_wire(server, checks):
 def worker(source, case, dependency_paths, phase):
     """Run the host loop. Do not call plugin hooks or middleware by hand."""
     sys.path[:0] = [str(source), *map(str, dependency_paths), str(ROOT / "scripts")]
-    from check_plugin_hermes import Fence, merge_config, summary_rows_ok, synthetic_history
+    from check_plugin_hermes import Fence, append_history, merge_config, summary_rows_ok, synthetic_history
     home = Path(os.environ["HERMES_HOME"])
     scenario = home.parent
     installed = home / "plugins" / "warm_compaction"
@@ -192,7 +192,7 @@ def worker(source, case, dependency_paths, phase):
             history = synthetic_history(20)
             for row in history:
                 row["content"] = row["content"].strip()
-            db.append_messages_batch(SID, history)
+            append_history(db, SID, history)
             session_id = SID
         else:
             session_id = (scenario / "session-id").read_text(encoding="utf-8")
