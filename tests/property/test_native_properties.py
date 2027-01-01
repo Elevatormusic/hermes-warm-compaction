@@ -68,7 +68,8 @@ def capture(rows, reply, route):
                              "cache_control": {"type": "ephemeral"}}],
                     messages=anthropic._rows(rows), max_tokens=4096, thinking={"type": "disabled"})
     return {"session_id": "synthetic-session", "route": route, "body": body,
-            "digests": [row_digest(row) for row in rows], "reply": {
+            "digests": [row_digest(row) for row in rows],
+            "anchor": (id(rows[0]), id(rows[-1])) if rows else None, "reply": {
                 "content": reply["content"], "tool_calls": [[call["id"], call["function"]["name"]]
                                                             for call in reply.get("tool_calls", [])]}}
 
@@ -319,8 +320,8 @@ class CaptureLifecycleProperties(unittest.TestCase):
                             provider="synthetic-provider", api_key="synthetic-key")
         engine.on_session_start("synthetic-session")
         saved["key_stamp"] = engine._key_stamp()
-        store._sessions["synthetic-session"] = copy.deepcopy(saved)
-        current = copy.deepcopy([*rows, reply])
+        store._sessions["synthetic-session"] = saved
+        current = [*rows, reply]
         valid = True
         for step, action in enumerate(actions):
             if action == "same":
