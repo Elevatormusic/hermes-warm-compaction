@@ -49,16 +49,20 @@ def wire(rows):
 def capture_for(rows, reply, *, route=ROUTE, body_extra=None, session="s1", system=SYSTEM):
     """Return a capture in the form that CaptureStore.latest() gives."""
     body = {"model": route[0], "messages": [copy.deepcopy(system), *wire(rows)], **(body_extra or {})}
+    calls = reply.get("tool_calls", [])
+    captured_reply = {
+        "role": "assistant",
+        "content": reply.get("content") or "",
+        "tool_calls": [[call["id"], call["function"]["name"]] for call in calls],
+    }
+    if calls:
+        captured_reply["tool_arguments"] = [call["function"].get("arguments") for call in calls]
     return {
         "session_id": session,
         "route": tuple(route),
         "digests": [row_digest(row) for row in rows],
         "body": body,
-        "reply": {
-            "role": "assistant",
-            "content": reply.get("content") or "",
-            "tool_calls": [[call["id"], call["function"]["name"]] for call in reply.get("tool_calls", [])],
-        },
-        "finish_reason": "tool_calls" if reply.get("tool_calls") else "stop",
+        "reply": captured_reply,
+        "finish_reason": "tool_calls" if calls else "stop",
         "captured_at": 0.0,
     }

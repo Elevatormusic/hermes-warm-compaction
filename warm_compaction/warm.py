@@ -91,13 +91,66 @@ class Malformed(Exception):
     """A response row cannot be represented safely as conversation history."""
 
 
+def _routed_deferred_call(name: Any, arguments: Any) -> tuple[str, Any] | None:
+    """Return (tool name, arguments) when Hermes main rewrote a deferred call after the captured reply.
+
+    agent.turn_tool_validation._route_deferred_call changes the row name to tool_call and wraps the
+    original call in {"calls": [{"name": ..., "arguments": {...}}]} between the API response and the
+    persisted history. Any other shape is not this rewrite.
+    """
+    if name != "tool_call":
+        return None
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return None
+    if not isinstance(arguments, dict) or set(arguments) != {"calls"}:
+        return None
+    entries = arguments["calls"]
+    if not isinstance(entries, list) or len(entries) != 1:
+        return None
+    entry = entries[0]
+    if (not isinstance(entry, dict) or set(entry) != {"name", "arguments"}
+            or not isinstance(entry["name"], str)):
+        return None
+    return entry["name"], entry["arguments"]
+
+
+def _no_arguments(value: Any) -> Any:
+    if value is None or (isinstance(value, str) and value.strip() in ("", "null")):
+        return {}
+    return value
+
+
+def _same_reply_arguments(stored: Any, routed: Any) -> bool:
+    return _arguments(_no_arguments(stored)) == _arguments(_no_arguments(routed))
+
+
 def _matches_reply(row: Any, reply: dict[str, Any]) -> bool:
     if attr(row, "role") != "assistant":
         return False
-    calls = [[call_id, name] for call_id, name, _arguments in tool_calls_of(row)]
+    calls = tool_calls_of(row)
+    expected = reply["tool_calls"]
+    if len(calls) != len(expected):
+        return False
+    stored_arguments = reply.get("tool_arguments")
+    if stored_arguments is not None and (
+            not isinstance(stored_arguments, list) or len(stored_arguments) != len(expected)):
+        return False
+    for index, ((call_id, name, arguments), wanted) in enumerate(zip(calls, expected)):
+        if not isinstance(wanted, (list, tuple)) or len(wanted) != 2 or call_id != wanted[0]:
+            return False
+        if name == wanted[1]:
+            continue
+        routed = _routed_deferred_call(name, arguments)
+        if routed is None or routed[0] != wanted[1]:
+            return False
+        if stored_arguments is not None and not _same_reply_arguments(stored_arguments[index], routed[1]):
+            return False
     # Hermes can keep the sent reply text in api_content and leave content empty or normalized.
     text = reply_text(reply["content"])
-    return calls == reply["tool_calls"] and text in (reply_text(attr(row, "content")), reply_text(api_content(row)))
+    return text in (reply_text(attr(row, "content")), reply_text(api_content(row)))
 
 
 def split_history(capture: dict[str, Any], messages: list) -> tuple[list, list]:

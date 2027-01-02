@@ -31,6 +31,7 @@ Changes in the fork [giodavTheBigfootGuy/hermes-warm-compaction](https://github.
 
 ### Fixed
 
+- Match a Hermes main deferred tool call after the host rewrites it to the `tool_call` bridge row: the capture keeps the sent call arguments and `split_history` accepts only the bridge envelope for the same call id, tool name, and arguments. Automatic tool-loop compactions no longer fall back with `history_changed:reply`.
 - A live tool row (with `name` and `tool_name`) and its DB-reloaded form (with `tool_name` only) now produce the same digest.
 - Concurrent engines or clones that share a session ID no longer invalidate each other's in-flight capture through the key stamp.
 

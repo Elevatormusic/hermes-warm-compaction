@@ -1212,7 +1212,7 @@ def check_host_commit_boundaries(engine, checks):
     probe.on_session_start("wc-boundary-0", platform="cli")
     probe.update_model(model=MODEL, context_length=CONTEXT_LENGTH, base_url=PLACEHOLDER_URL,
                        api_key="no-key-required", provider="custom", api_mode="chat_completions")
-    host = SimpleNamespace(context_compressor=probe, platform="cli")
+    host = SimpleNamespace(context_compressor=probe, platform="cli", _gateway_session_key=None)
     history = synthetic_history()
 
     def queue(next_session):

@@ -332,12 +332,14 @@ class CaptureStore:
         elif stamp_values:
             return None
         try:
+            calls = tool_calls_of(assistant_message)
             reply = {
                 "role": "assistant",
                 "content": plain_text(attr(assistant_message, "content")),
-                "tool_calls": unique_call_ids(
-                    [[call_id, name] for call_id, name, _arguments in tool_calls_of(assistant_message)]),
+                "tool_calls": unique_call_ids([[call_id, name] for call_id, name, _arguments in calls]),
             }
+            if calls:
+                reply["tool_arguments"] = [arguments for _call_id, _name, arguments in calls]
         except Exception:
             return None
         measured = usage.get("prompt_tokens") if isinstance(usage, dict) else None

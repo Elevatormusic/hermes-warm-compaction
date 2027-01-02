@@ -31,8 +31,11 @@ def request(**extra):
 
 
 def reply_object(content="done", calls=()):
-    tool_calls = [SimpleNamespace(id=call_id, function=SimpleNamespace(name=name, arguments="{}"))
-                  for call_id, name in calls]
+    tool_calls = []
+    for call in calls:
+        call_id, name = call[:2]
+        arguments = call[2] if len(call) > 2 else "{}"
+        tool_calls.append(SimpleNamespace(id=call_id, function=SimpleNamespace(name=name, arguments=arguments)))
     return SimpleNamespace(content=content, tool_calls=tool_calls or None)
 
 
@@ -314,6 +317,14 @@ class CaptureStoreTest(unittest.TestCase):
     def test_keeps_tool_call_ids_and_names(self):
         self.run_request(finish="tool_calls", message=reply_object("", [("c1", "read")]))
         self.assertEqual(self.store.latest("s1")["reply"]["tool_calls"], [["c1", "read"]])
+
+    def test_keeps_tool_call_arguments_for_a_deferred_route(self):
+        message = reply_object("", [("c1", "note", '{"text":"first"}'), ("c1", "note", '{"text":"second"}')])
+        self.run_request(finish="tool_calls", message=message)
+        self.assertEqual(self.store.latest("s1")["reply"]["tool_arguments"],
+                         ['{"text":"first"}', '{"text":"second"}'])
+        self.assertEqual(self.store.latest("s1")["reply"]["tool_calls"],
+                         [["c1", "note"], ["c1_d2", "note"]])
 
     def test_other_api_mode_keeps_no_body(self):
         self.run_request(api_mode="bedrock_converse")

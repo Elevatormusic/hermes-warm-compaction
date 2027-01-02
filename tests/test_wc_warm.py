@@ -85,6 +85,56 @@ class RepeatedCallIdTest(unittest.TestCase):
             split_history(capture, [*rows, reply, tool("c1", "r1")])
 
 
+class RoutedDeferredCallTest(unittest.TestCase):
+    def test_hermes_route_of_a_deferred_call_matches_the_captured_reply(self):
+        rows = history()
+        reply = assistant("", [("c1", "wc_note", '{"note": "synthetic"}')])
+        capture = capture_for(rows, reply)
+        routed = assistant("", [("c1", "tool_call", json.dumps(
+            {"calls": [{"name": "wc_note", "arguments": {"note": "synthetic"}}]}))])
+        answer = tool("c1", "synthetic result")
+        new_rows, trailing = split_history(capture, [*rows, routed, answer])
+        self.assertEqual(new_rows, [routed, answer])
+        self.assertEqual(trailing, [])
+
+    def test_hermes_route_accepts_canonical_argument_equality(self):
+        rows = history()
+        reply = assistant("", [("c1", "wc_note", '{"b": 2, "a": [1]}')])
+        capture = capture_for(rows, reply)
+        routed = assistant("", [("c1", "tool_call", json.dumps(
+            {"calls": [{"name": "wc_note", "arguments": {"a": [1], "b": 2}}]}))])
+        new_rows, _trailing = split_history(capture, [*rows, routed, tool("c1", "synthetic result")])
+        self.assertEqual(new_rows, [routed, tool("c1", "synthetic result")])
+
+    def test_hermes_route_must_keep_the_same_call(self):
+        rows = history()
+        reply = assistant("", [("c1", "wc_note", '{"note": "synthetic"}')])
+        capture = capture_for(rows, reply)
+        routes = (
+            {"calls": [{"name": "other", "arguments": {"note": "synthetic"}}]},
+            {"calls": [{"name": "wc_note", "arguments": {"note": "other"}}]},
+            {"calls": [{"name": "wc_note", "arguments": {"note": "synthetic"}, "extra": 1}]},
+            {"calls": [{"name": "wc_note", "arguments": {"note": "synthetic"}}], "extra": 1},
+            {"calls": [{"name": "wc_note", "arguments": {"note": "synthetic"}},
+                       {"name": "wc_note", "arguments": {}}]},
+        )
+        for arguments in routes:
+            with self.subTest(arguments=arguments), self.assertRaises(WarmRefusal) as caught:
+                routed = assistant("", [("c1", "tool_call", json.dumps(arguments))])
+                split_history(capture, [*rows, routed, tool("c1", "synthetic result")])
+            self.assertEqual(caught.exception.args, ("history_changed:reply",))
+
+    def test_a_capture_without_arguments_still_matches_the_route_by_name(self):
+        rows = history()
+        reply = assistant("", [("c1", "wc_note", '{"note": "synthetic"}')])
+        capture = capture_for(rows, reply)
+        capture["reply"].pop("tool_arguments")
+        routed = assistant("", [("c1", "tool_call", json.dumps(
+            {"calls": [{"name": "wc_note", "arguments": {"note": "synthetic"}}]}))])
+        new_rows, _trailing = split_history(capture, [*rows, routed, tool("c1", "synthetic result")])
+        self.assertEqual(new_rows, [routed, tool("c1", "synthetic result")])
+
+
 class ApiContentHistoryTest(unittest.TestCase):
     def test_assembled_capture_matches_stored_context(self):
         from warm_compaction.rows import row_digest
