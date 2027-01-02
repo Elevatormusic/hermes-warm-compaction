@@ -568,7 +568,7 @@ def run_phase(spec, session_dir):
             initial[3]["content"] = "[CONTEXT SUMMARY]: Synthetic earlier summary."
             initial[3]["_compressed_summary"] = True
             initial[5]["display_kind"] = "compaction_notice"
-        db.append_messages_batch(sid, initial)
+        append_history(db, sid, initial)
         agent = AIAgent(base_url=server.base_url, api_key="no-key-required", provider="custom",
                         api_mode="chat_completions", model=MODEL,
                         enabled_toolsets=["wc_test"] if scenario in AUTO_SCENARIOS else [],
@@ -667,10 +667,11 @@ def rollback_phase(spec, session_dir):
         db = SessionDB(home / "state.db")
         saved = db.get_messages_as_conversation(sid)
         result["reloaded_first_rows"] = [row_shape(row) for row in saved[:3]]
+        # The database drops the private summary flags; find the summary row by its markers in either shape.
+        summary_row = next((row for row in saved[:2] if "[CONTEXT SUMMARY]:" in str(row.get("content") or "")), None)
         checks["saved_history_has_plugin_summary"] = (
             len(saved) >= 3 and [row.get("role") for row in saved[:2]] == ["user", "assistant"]
-            and str(saved[1].get("content") or "").startswith("[CONTEXT SUMMARY]:")
-            and HANDOFF_GOAL in str(saved[1].get("content") or ""))
+            and summary_row is not None and HANDOFF_GOAL in str(summary_row.get("content") or ""))
         agent = AIAgent(base_url=server.base_url, api_key="no-key-required", provider="custom",
                         api_mode="chat_completions", model=MODEL, enabled_toolsets=[], disabled_toolsets=[],
                         quiet_mode=True, skip_context_files=True, skip_memory=True, skip_background_review=True,
@@ -767,10 +768,48 @@ def check_warm_request(server, checks, label, tool_rows=0):
         checks[f"{label}_tool_rows_sent"] = roles == ["assistant", *["tool"] * tool_rows, "user"]
 
 
+def summary_text(history):
+    """Return the summary body from either the two-row summary shape or the merged composite carrier."""
+    if len(history) < 2 or history[0].get("role") != "user" or history[0].get("_compressed_summary") is not True:
+        return ""
+    second = history[1]
+    if second.get("role") == "assistant" and second.get("_compressed_summary") is True:
+        return str(second.get("content") or "")
+    if history[0].get("_compressed_summary_has_user_turn") is True:
+        return str(history[0].get("content") or "")
+    return ""
+
+
 def summary_rows_ok(history):
-    return (len(history) >= 3 and history[0].get("role") == "user" and history[1].get("role") == "assistant"
-            and history[0].get("_compressed_summary") is True and history[1].get("_compressed_summary") is True
-            and str(history[1].get("content") or "").startswith("[CONTEXT SUMMARY]:"))
+    if len(history) < 2 or history[0].get("role") != "user":
+        return False
+    first, second = history[0], history[1]
+    if first.get("_compressed_summary") is True:
+        if second.get("role") == "assistant" and second.get("_compressed_summary") is True:
+            return len(history) >= 3 and str(second.get("content") or "").startswith("[CONTEXT SUMMARY]:")
+        # A merged composite carrier (in memory, or reloaded from the database without its private
+        # _compressed_summary_has_user_turn flag) still carries the summary body in the first row.
+        return "[CONTEXT SUMMARY]:" in str(first.get("content") or "")
+    # Rows reloaded from the database drop the private summary flags: use the summary marker instead.
+    if "[CONTEXT SUMMARY]:" in str(first.get("content") or ""):
+        return True
+    return (len(history) >= 3 and second.get("role") == "assistant"
+            and str(second.get("content") or "").startswith("[CONTEXT SUMMARY]:"))
+
+
+def append_history(db, session_id, rows):
+    """Store seed rows through the SessionDB API of this Hermes version."""
+    batch = getattr(db, "append_messages_batch", None)
+    if callable(batch):
+        batch(session_id, rows)
+        return
+    # Newer Hermes has only the single-row API: forward every field it accepts so seeded
+    # reasoning / summary / display metadata survive the round trip like in the batch API.
+    parameters = inspect.signature(db.append_message).parameters
+    for row in rows:
+        kwargs = {key: value for key, value in row.items()
+                  if key in parameters and key not in ("session_id", "role", "content")}
+        db.append_message(session_id, row.get("role"), row.get("content"), **kwargs)
 
 
 def native_warm_handoff_capabilities():
@@ -848,11 +887,11 @@ def run_manual(agent, engine, db, history, server, result, checks, scenario, com
     checks["tail_starts_with_user"] = after[2].get("role") == "user"
     if scenario in ("enable_manual_warm", "manual_context"):
         check_warm_request(server, checks, "warm")
-        checks["handoff_in_summary"] = HANDOFF in str(after[1].get("content"))
+        checks["handoff_in_summary"] = HANDOFF in summary_text(after)
         checks["no_fallback_request"] = not by_kind(server, "fallback")
     if scenario == "manual_fallback":
         checks["one_fallback_request"] = len(by_kind(server, "fallback")) == 1
-        checks["fallback_in_summary"] = FALLBACK_SUMMARY in str(after[1].get("content"))
+        checks["fallback_in_summary"] = FALLBACK_SUMMARY in summary_text(after)
     saved = db.get_messages_as_conversation(agent.session_id)
     checks["history_saved"] = [row.get("content") for row in saved] == [row.get("content") for row in after]
     result["session_rotated"] = agent.session_id != f"wc-{scenario}"
@@ -863,7 +902,7 @@ def run_manual(agent, engine, db, history, server, result, checks, scenario, com
     checks["continuation_reply"] = bool(str(cont.get("final_response") or "").strip())
     later = by_kind(server, "main")[count:]
     checks["continuation_sends_summary"] = bool(later) and any(
-        str(row.get("content") or "").startswith("[CONTEXT SUMMARY]:") for row in later[0]["body"]["messages"])
+        "[CONTEXT SUMMARY]:" in str(row.get("content") or "") for row in later[0]["body"]["messages"])
     # Information only: Hermes rebuilds the system prompt during /compress. This is host behavior.
     result["continuation_keeps_custom_system_text"] = bool(later) and SYSTEM in str(
         later[0]["body"]["messages"][0].get("content") or "")
@@ -1019,7 +1058,7 @@ def run_manual_whitespace(agent, engine, db, history, server, result, checks, co
         checks[f"{label}_removed_rows"] = removed > 0
         messages = session["history"]
         checks[f"{label}_summary_rows"] = summary_rows_ok(messages)
-        checks[f"{label}_handoff_in_summary"] = len(messages) >= 2 and HANDOFF in str(messages[1].get("content"))
+        checks[f"{label}_handoff_in_summary"] = HANDOFF in summary_text(messages)
         checks[f"{label}_tail_question_exact"] = any(
             row.get("role") == "user" and row.get("content") == question for row in messages[2:])
         saved = db.get_messages_as_conversation(agent.session_id)
@@ -1105,6 +1144,10 @@ def run_auto_failures(agent, engine, history, server, result, checks, statuses, 
     outcomes, notice_turn = [], None
     messages = history
     for turn in range(4):
+        if turn:
+            # A compaction must have rows before the tail to cut: keep the synthetic history growing,
+            # as run_manual_reasoning does, so each turn reaches the warm path and its own outcome.
+            messages = list(messages) + synthetic_history(20)
         before = len(statuses)
         reply = agent.run_conversation(questions[turn % 2], system_message=SYSTEM, conversation_history=messages)
         messages = list(reply.get("messages") or [])
@@ -1169,7 +1212,7 @@ def check_host_commit_boundaries(engine, checks):
     probe.on_session_start("wc-boundary-0", platform="cli")
     probe.update_model(model=MODEL, context_length=CONTEXT_LENGTH, base_url=PLACEHOLDER_URL,
                        api_key="no-key-required", provider="custom", api_mode="chat_completions")
-    host = SimpleNamespace(context_compressor=probe, platform="cli")
+    host = SimpleNamespace(context_compressor=probe, platform="cli", _gateway_session_key=None)
     history = synthetic_history()
 
     def queue(next_session):

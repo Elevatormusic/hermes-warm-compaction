@@ -278,7 +278,8 @@ class NativeTailTest(unittest.TestCase):
                          "input": responses.wire_rows(rows[:-1]), "max_output_tokens": 4096}
                         if mode == "codex_responses" else {"model": "fake", "system": system,
                             "messages": anthropic._rows(rows[:-1]), "max_tokens": 4096})
-                capture = {"route": engine._wc_route, "digests": [row_digest(row) for row in rows[:-1]], "body": body,
+                captured = rows[:-1]
+                capture = {"route": engine._wc_route, "digests": [row_digest(row) for row in captured], "body": body,
                            "reply": {"content": rows[-1]["content"], "tool_calls": []}}
                 with patch.object(fixture.store, "latest", return_value=capture):
                     self.assertIs(engine._budget_capture(capture, rows), capture)

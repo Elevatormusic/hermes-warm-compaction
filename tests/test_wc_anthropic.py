@@ -33,10 +33,12 @@ class BuildTest(unittest.TestCase):
     def build(self, cap=None, messages=None, context=100000):
         return anthropic.build_request(cap or self.capture, messages or self.messages, ROUTE, context, INSTRUCTION)
 
-    def refusal(self, code, callback):
+    def refusal(self, code, callback, subcode=None):
         with self.assertRaises(WarmRefusal) as caught:
             callback()
         self.assertEqual(caught.exception.code, code)
+        if subcode is not None:
+            self.assertEqual(caught.exception.detail.get("subcode"), subcode)
 
     def test_keeps_the_native_prefix_and_settings_without_mutation(self):
         self.capture["body"].update(tool_choice={"type": "auto"}, tools=[{
@@ -125,17 +127,21 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(body["messages"][-2]["content"], [thought, call])
 
     def test_new_reasoning_and_media_are_refused(self):
+        subcodes = {"reasoning_details": "thinking_not_list", "reasoning_content": "reasoning_mirror_mismatch",
+                    "anthropic_content_blocks": "blocks_not_list",
+                    "_anthropic_content_blocks": "private_anthropic_blocks"}
         for key in anthropic.OPAQUE_ROWS:
             with self.subTest(key=key):
                 reply = dict(self.reply, **{key: "synthetic opaque field"})
                 self.refusal("source_transform_unsupported", lambda reply=reply: self.build(
-                    messages=[*self.rows, reply]))
+                    messages=[*self.rows, reply]), subcode=subcodes[key])
         reply = dict(self.reply, api_content=[{"type": "image", "source": {"type": "base64", "data": "fake"}}])
         # The plain content itself must be unsupported too: api_content is a string-only sidecar in Hermes.
         reply["content"] = reply["api_content"]
         cap = capture(self.rows, self.reply)
         cap["reply"]["content"] = ""
-        self.refusal("source_transform_unsupported", lambda: self.build(cap, [*self.rows, reply]))
+        self.refusal("source_transform_unsupported", lambda: self.build(cap, [*self.rows, reply]),
+                     subcode="non_text_part")
 
     def test_changed_capture_text_and_native_media_are_refused(self):
         self.capture["body"]["messages"][0]["content"][0]["text"] = "changed"
@@ -163,7 +169,7 @@ class BuildTest(unittest.TestCase):
     def test_signed_ordered_source_rows_are_refused(self):
         self.rows[1]["anthropic_content_blocks"] = [{"type": "text", "text": "other"}]
         self.capture["digests"] = [row_digest(r) for r in self.rows]
-        self.refusal("source_transform_unsupported", self.build)
+        self.refusal("source_transform_unsupported", self.build, subcode="blocks_content_mismatch")
 
     def test_size_estimate_includes_system_and_keeps_manual_thinking_budget(self):
         cap = copy.deepcopy(self.capture)
@@ -209,15 +215,17 @@ class BuildTest(unittest.TestCase):
         self.rows[1].update(reasoning_details=blocks, reasoning_content="synthetic")
         self.capture = capture(self.rows, self.reply)
         self.capture["body"]["messages"][1]["content"][0]["signature"] = "changed"
-        self.refusal("source_transform_unsupported", self.build)
-        for details in ([{"type": "thinking", "thinking": "unsigned"}],
-                        [{"type": "redacted_thinking", "data": ""}],
-                        [{"type": "custom.native_assistant", "payload": "opaque"}],
-                        [{**blocks[0], "output_only": True}]):
+        self.refusal("source_transform_unsupported", self.build, subcode="native_messages_differ")
+        # Restore a clean capture so the new reply's own thinking blocks are what is checked below.
+        self.capture = capture(self.rows, self.reply)
+        for details, subcode in (([{"type": "thinking", "thinking": "unsigned"}], "thinking_block_shape"),
+                                 ([{"type": "redacted_thinking", "data": ""}], "thinking_signature_missing"),
+                                 ([{"type": "custom.native_assistant", "payload": "opaque"}], "thinking_block_shape"),
+                                 ([{**blocks[0], "output_only": True}], "thinking_block_shape")):
             reply = dict(self.reply, reasoning_details=details)
             with self.subTest(details=details):
                 self.refusal("source_transform_unsupported", lambda reply=reply: self.build(
-                    messages=[*self.rows, reply]))
+                    messages=[*self.rows, reply]), subcode=subcode)
 
 
 class HeaderTest(unittest.TestCase):

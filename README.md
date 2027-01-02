@@ -3,13 +3,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Elevatormusic/hermes-warm-compaction/actions/workflows/tests.yml"><img src="https://github.com/Elevatormusic/hermes-warm-compaction/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <a href="https://github.com/Elevatormusic/hermes-warm-compaction/actions/workflows/lint.yml"><img src="https://github.com/Elevatormusic/hermes-warm-compaction/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
+  <a href="https://github.com/giodavTheBigfootGuy/hermes-warm-compaction/actions/workflows/tests.yml"><img src="https://github.com/giodavTheBigfootGuy/hermes-warm-compaction/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <a href="https://github.com/giodavTheBigfootGuy/hermes-warm-compaction/actions/workflows/lint.yml"><img src="https://github.com/giodavTheBigfootGuy/hermes-warm-compaction/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-FF6B3D" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB" alt="Python 3.10 or later">
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Hermes%20Agent-45871e10%2B-5E6878" alt="Hermes Agent 45871e10 or later"></a>
   <img src="https://img.shields.io/badge/dependencies-none-2EA44F" alt="No dependencies">
 </p>
+
+> **Fork.** This repository is a fork of [Elevatormusic/hermes-warm-compaction](https://github.com/Elevatormusic/hermes-warm-compaction), maintained by [giodavTheBigfootGuy](https://github.com/giodavTheBigfootGuy). The engine is kept as upstream wrote it; the fork's own additions are specified in [Fork changes](#fork-changes) below and in [CHANGELOG.md](CHANGELOG.md#fork). The upstream text that follows stays valid except where that section says otherwise. Development of this fork was done with **moonshotai/kimi-k3.1-pro, moonshotai/kimi-k3.2-flash, and deepseek/deepseek-v4.1-flash-1214**.
 
 <p align="center">
   <a href="#install">Install</a> ·
@@ -22,6 +24,49 @@
 `warm_compaction` is a context engine plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent). At each compaction, the main model writes the handoff summary on the cached prefix of its last request. The server reads only the new rows, so the compaction is faster.
 
 It works on unpatched Hermes Agent. It uses documented plugin APIs only: no host patch, no subclass of the built-in compressor, and no runtime wrapping of Hermes code.
+
+## Fork changes
+
+The fork keeps the warm-compaction design of upstream. It adds the items below; the complete list is in [CHANGELOG.md](CHANGELOG.md#fork).
+
+- **Cold-cache tool-result pruning.** A separate trigger, `prune_tokens` (default 100,000 tokens), runs after a tool round, only when the provider cache is already cold. It replaces old large tool results with the one-line Hermes tool summary and keeps the original in the Hermes archive (`tools.results`). It does not call a model and does not move the compaction threshold. It skips the last 6 rows (`protect_last_n`), the running turn, `skill_view` and `skills_list` results, already archived results, and a prune that would reclaim less than `prune_min_reclaim_tokens`. After a committed prune the next prune needs fresh growth beyond both the trigger and the reclaim, and the session capture is forgotten. See [Cold-cache tool-result pruning](#cold-cache-tool-result-pruning).
+- **`## Transcript recovery` pointer.** After the handoff gate, the stored summary gets a short section with the session ID and the `session_search` arguments (`query`, `around_message_id`, `role_filter: user,assistant,tool`). The summary budget counts the pointer.
+- **Optional `## Unverified` section** in the warm handoff and the relaxed fallback. It lists claims, results, paths, or values that the conversation does not confirm, each with the command or path that checks it. A reply without it still passes.
+- **Advisory handoff warnings.** `handoff.filling_warnings` reports placeholder-only sections, unquoted user instructions, and a completed or cancelled item in `Next step`. The reply still passes; the engine records `quality_warnings` in the status and in the log line. `- none` in `Next step` is valid and is not a warning.
+- **Safe refusal detail.** Each `WarmRefusal` carries a bounded `.detail` dict with labels, field names, subcodes, indexes, and counts; never message text, URLs, or values. It appears as `refusal_detail` in `warm_last` and in the log line. The Responses and Anthropic source checks report the stage and the subcode that refused.
+- **Merged summary carrier.** When the tail starts with an ordinary (or hidden) user row, `layout.build` joins the summary and that row into one composite user row with `_compressed_summary` and `_compressed_summary_has_user_turn`. Hermes's turn splitter unwraps this shape. A `/steer` row, a typed user row, or a summary row stays separate. `layout.summary_live_content` and `layout.live_user_row` expose the live half.
+- **Detached-fork detection.** When the plugin context has a callable `fork_origin()`, the plugin uses it before the prompt-prefix check: a non-empty value drops the request, and an empty string is trusted as a main turn. `entry.py` passes it to the capture store.
+- **One key stamp per engine owner.** Engines or clones that share a session ID keep their own key-stamp callable, up to 8 per session. One engine's registration does not invalidate another engine's in-flight request.
+- **Ledger.** Identical command results are deduplicated with a `(xN)` suffix; the kept error line is the final error line of a traceback; command text is capped at 120 characters; the heading is `### Commands: N total, M failed` and counts invocations, including repeats; an earlier `### Commands` heading from upstream text is kept. The command list is smaller, so the ledger holds more files in the same budget.
+- **Copied user messages use the display text.** The copied text is the user's stored content, cut only by the stated start and end cut; the host's `api_content` scaffolding is never copied. A prepended row keeps its `name`, `display_kind`, and `api_content`; if the row also carries a summary, only its live half is copied. When the tail already keeps a newer real user row, no older row is prepended.
+- **Fallback transcript evidence.** The transcript labels the latest assistant reply and the latest user message that stay in the live tail (`[latest assistant reply - kept in tail]`, `[latest user message - kept in tail]`). Headings and structural prose are English; user quotes stay in their original language.
+- **Automatic status text.** When Hermes asks for automatic status along with token values, the engine returns a progress line (`⚠ Compacting context (~N tokens; threshold N) via warm_compaction.`, or the idle variant) after a pending notice. Without token values it returns the host text as before.
+- **Entry point.** `register(ctx)` and the missing-API check are in `warm_compaction/entry.py`; `__init__.py` only imports them. Hermes no longer loads the folder with its context engine loader, so the `Context engine 'warm_compaction' loaded but no engine instance found` warning no longer appears (it is still listed under [Limits](#limits) as an upstream limit).
+- **Digest parity.** `rows.row_digest` reads `tool_name` when a tool row has no `name`, so a live row and a DB-reloaded row hash equally. `reasoning` is part of the digest.
+
+### Defaults the fork recommends
+
+The fork recommends the defaults as they are now: no setting needs tuning. These are the values that `plugin.yaml` and `engine.DEFAULTS` ship. Writing them out explicitly is optional.
+
+```yaml
+plugins:
+  entries:
+    warm_compaction:
+      settings:
+        threshold: 0.5                   # automatic compaction start, fraction of the window
+        tail_tokens: 0                   # 0 = 2.5% of the window, from 10,000 to 25,000
+        user_copy_chars: 24000           # total characters of copied user messages
+        warm: true                       # false = fallback summary only (comparison runs)
+        summary_words: 600               # words the handoff instruction asks for
+        warm_providers: ""               # empty = every provider
+        ledger: true                     # work ledger after the summary
+        fallback_format: relaxed         # relaxed | quoted
+        ledger_on_failure: true          # ledger-only summary when both summaries fail
+        timeout_s: 300                   # warm request limit; fallback deadline
+        prune_tokens: 100000             # cold-cache prune trigger in tokens; 0 = off
+        prune_min_result_chars: 8000     # smallest old tool result the prune looks at
+        prune_min_reclaim_tokens: 16000  # smallest reclaim the prune commits
+```
 
 <a id="warm_compaction-vs-hermes-lcm-vs-built-in"></a>
 
@@ -42,7 +87,7 @@ Run these commands in a terminal (PowerShell, Terminal, or any shell) where the 
 1. Install and enable the plugin:
 
    ```bash
-   hermes plugins install Elevatormusic/hermes-warm-compaction#warm_compaction --enable
+   hermes plugins install giodavTheBigfootGuy/hermes-warm-compaction#warm_compaction --enable
    ```
 
 2. Select the engine:
@@ -66,9 +111,9 @@ Run these commands in a terminal (PowerShell, Terminal, or any shell) where the 
   <img src="assets/how-it-works.svg" alt="The built-in compressor sends a separate summary request with a new prompt prefix. warm_compaction sends the last request again with the new rows and a handoff instruction, so the server reuses its prefix cache." width="100%">
 </p>
 
-At each compaction, the plugin sends the last main-model request of the session again. It adds the rows that came after that request and one handoff instruction at the end. This is the *warm request*. The server can reuse the cached prefix of the earlier request, so it reads only the new rows. The reply is a Markdown handoff with six headings: Goal, User instructions, Current state, Decisions, Key facts, and Next step. Decisions is optional: a reply without it passes the gate, so a small model that leaves it out still compacts. The plugin replaces the older rows with the handoff and keeps a verbatim tail of recent rows.
+At each compaction, the plugin sends the last main-model request of the session again. It adds the rows that came after that request and one handoff instruction at the end. This is the *warm request*. The server can reuse the cached prefix of the earlier request, so it reads only the new rows. The reply is a Markdown handoff with seven headings: Goal, User instructions, Current state, Decisions, Key facts, Unverified, and Next step. Decisions and Unverified are optional: a reply without them passes the gate, so a small model that leaves them out still compacts. The plugin replaces the older rows with the handoff and keeps a verbatim tail of recent rows.
 
-After the handoff, the plugin adds a **work ledger**. Code writes the ledger from the tool calls and tool results before the tail; no model writes it. It has two lists: the commands that ran, each with its exit code (or `exit unknown`) and the first error line of its output, and the files that tools wrote, changed, moved, or deleted. A failed edit, or an edit without a result, is listed as a tool call, not as a changed file. Reads are not listed. A later compaction keeps the ledger lines of the earlier summary and adds the new ones. The ledger uses the summary budget that the handoff leaves, at most 1,000 estimated tokens; when it is too large, the oldest commands go first, then the oldest files. It is reference data for the next request, not a list of tasks. Set `ledger: false` to turn it off.
+After the handoff, the plugin adds a **work ledger**. Code writes the ledger from the tool calls and tool results before the tail; no model writes it. It has two lists: the commands that ran, each with its exit code (or `exit unknown`) and the final error line of its output, identical command results deduplicated with a `(xN)` suffix under a `### Commands: N total, M failed` heading, and the files that tools wrote, changed, moved, or deleted. A failed edit, or an edit without a result, is listed as a tool call, not as a changed file. Reads are not listed. A later compaction keeps the ledger lines of the earlier summary and adds the new ones. The ledger uses the summary budget that the handoff leaves, at most 1,000 estimated tokens; when it is too large, the oldest commands go first, then the oldest files. It is reference data for the next request, not a list of tasks. Set `ledger: false` to turn it off.
 
 If the warm request cannot run, or if its reply fails the gate, the same compaction attempt uses a model-based fallback summary through the Hermes auxiliary route. If neither path produces a usable summary and the rows before the tail have tool work, the plugin compacts with a **ledger-only summary**: the handoff headings with an unknown line, the work ledger, and the copied user messages (`path=ledger`). This keeps a small local model from growing the context without limit when it cannot write a valid summary. Without tool work, or with `ledger_on_failure: false`, the plugin stops the current compaction pass, preserves its original input history, and reports an error with safe codes only. Hermes can retry an automatic failure; the plugin cannot stop the entire host turn through its documented API. When Hermes cancels an attempt, the history stays unchanged.
 
@@ -89,6 +134,19 @@ The plugin does this for manual `/compress` and for automatic compaction.
 
 From the server documentation and issue trackers; tested here only on DGX and LM Studio. Where the server does not report the counter, the log shows `cached_tokens=None` (unknown). With llama.cpp `--parallel` above 1, the warm request can go to a different slot and miss the cache.
 
+## Cold-cache tool-result pruning
+
+This section describes a fork feature. Hermes calls the engine's `prune_tool_results_only` hook after a tool round, with the current token count, `cold_cache`, and `turn_start`. The fork uses that hook for an independent trigger, `prune_tokens` (default 100,000 tokens). It makes no model call and does not change the compaction threshold.
+
+- Nothing happens when `prune_tokens` is 0, the cache is warm, the token count is below the trigger, or the count is below the re-arm point.
+- A tool result is eligible when it is before the last 6 rows (`protect_last_n`) and before the running turn, longer than `prune_min_result_chars`, not a `skill_view` or `skills_list` result, and not already a Hermes `<persisted-output>` or an archive pointer.
+- The stub is the Hermes one-line tool summary (`agent.context_compressor._summarize_tool_result`). The original goes to the Hermes archive (`tools.results.archive_pruned_originals`), and the stub keeps the archive pointer, so the row still leads to the full output.
+- The prune commits only when the estimated reclaim is at least `prune_min_reclaim_tokens` and every stub has its archive pointer. Otherwise the history comes back unchanged (the same list object).
+- After a committed prune, the engine re-arms at the current size plus the largest of the trigger, the reclaim, and `prune_min_reclaim_tokens`. The next prune needs fresh growth past that point, so a rewrite does not become a cache break on every turn.
+- A committed prune forgets the session capture, so the next compaction uses the fallback until a main request completes, and writes `warm_compaction pruned N tool results; reclaimed ~T tokens (A archives; R reverted)` to `logs/agent.log`.
+
+The prune never edits a tool row in place: the engine returns a new list, and Hermes commits it. The live context then holds the stub, not the full output; the full output stays readable through the archive pointer.
+
 ## Requirements
 
 - Hermes Agent `45871e10` (2026-10-02) or a later version that keeps the plugin APIs that the plugin uses. At load time, the plugin checks for each API. If an API is missing, the plugin registers nothing, writes a warning to the log, and Hermes keeps its built-in compressor.
@@ -100,13 +158,13 @@ From the server documentation and issue trackers; tested here only on DGX and LM
 Ask your agent:
 
 ```text
-Install this plugin and set it up: https://github.com/Elevatormusic/hermes-warm-compaction
+Install this plugin and set it up: https://github.com/giodavTheBigfootGuy/hermes-warm-compaction
 ```
 
 To install it yourself, run this command in a terminal on the computer where Hermes runs, then [select the engine](#select-the-engine):
 
 ```bash
-hermes plugins install Elevatormusic/hermes-warm-compaction#warm_compaction --enable
+hermes plugins install giodavTheBigfootGuy/hermes-warm-compaction#warm_compaction --enable
 ```
 
 The `#warm_compaction` part selects the plugin folder in the repository. To install a specific commit, add `--ref <40-character commit SHA>`. To install without enable, use `--no-enable`, then `hermes plugins enable warm_compaction`.
@@ -171,10 +229,13 @@ The settings are in `plugins.entries.warm_compaction.settings`. An invalid value
 | `warm` | bool | true | Set false to use only the fallback summary, for comparison runs |
 | `summary_words` | int, 1 or more | 600 | Word count the handoff instruction asks for. It applies to the warm request and the fallback summary. A larger value records more of a long session. The task, not this value, controls the final reply size |
 | `warm_providers` | text | empty: every provider | Comma-separated provider names that may use the warm path. A provider outside the list sends no warm request, so a route that can miss its prefix cache does not pay for the whole prompt. Names are matched without case. An empty value keeps every provider |
-| `ledger` | bool | true | Add the work ledger (commands with exit codes and first error lines, changed files) after the summary. Set false for comparison runs |
+| `ledger` | bool | true | Add the compact work ledger (deduplicated commands with exit codes and final error lines, changed files) after the summary. Set false for comparison runs |
 | `fallback_format` | `relaxed` or `quoted` | `relaxed` | Format of the fallback summary. `relaxed` uses the free handoff sections; `quoted` builds every section from verified source quotes. See [Fallback model and keys](#fallback-model-and-keys) |
 | `ledger_on_failure` | bool | true | When both model summaries fail and the rows before the tail have tool work, compact with a ledger-only summary instead of stopping. It applies only when `ledger` is true. Set false to keep the history unchanged in that case |
 | `timeout_s` | number, 10 to 3600 | 300 | Time limit in seconds for the warm request, and the shared deadline of the fallback summary calls. The fallback task `warm_compaction` gets the same value as its default timeout. The two paths run one after the other, so one compaction can take up to two times this value. Hermes has its own compression time limits (`compression.context_timeout_seconds`, `compression.context_total_ceiling_seconds`, default ceiling 600 seconds); a larger value needs them to be large enough too. A slow local model can need more than 300 seconds |
+| `prune_tokens` | int, 0 or more | 100000 | Fork feature. Independent cold-cache tool-result prune trigger in tokens. Set 0 to disable; it does not change the compaction threshold. See [Cold-cache tool-result pruning](#cold-cache-tool-result-pruning) |
+| `prune_min_result_chars` | int, 0 or more | 8000 | Fork feature. Minimum characters in an old tool result before the prune considers it. 0 uses the default |
+| `prune_min_reclaim_tokens` | int, 0 or more | 16000 | Fork feature. Minimum estimated tokens a prune must reclaim before the archived stubs are committed. 0 uses the default |
 
 ```yaml
 plugins:
@@ -254,17 +315,18 @@ The warm request uses the key that Hermes gives to the engine. The fallback requ
 Hermes writes compaction metadata to `logs/agent.log` in the Hermes home folder:
 
 ```text
-warm_compaction: path=warm reason=accepted elapsed_s=10.656 prompt_tokens=108021 cached_tokens=107968
+warm_compaction: path=warm reason=accepted elapsed_s=10.656 prompt_tokens=108021 cached_tokens=107968 quality_warnings=None refusal_detail={}
 ```
 
 - A successful `path` is `warm`, `fallback`, or `ledger` (the ledger-only summary). `path=aborted` means that the pass failed without replacing its input history. `reason` records the warm refusal; `fallback_reason` records the safe fallback error code, such as `unavailable`, `gate:<code>`, `summary_too_large`, `quote_capacity`, `capacity`, or `error:<exception class>`. No raw exception text is reported.
 - `reason` is `accepted` or the refusal code of the warm request: `disabled`, `no_capture`, `provider_not_allowed`, `api_mode_unsupported`, `auth_unsupported`, `route_changed`, `settings_unsupported`, `request_not_mapping`, `request_options_unsupported`, `request_not_json`, `source_transform_unsupported`, `history_changed`, `capacity`, `cancelled`, `middleware_unavailable`, `middleware_refused`, `middleware_rewrite`, `middleware_repeated`, `middleware_after_capture`, `middleware_order_unknown`, `headers_unknown`, `tls_unknown`, `tls_unverified`, `middleware_changed_reply`, `provider_error`, `timeout`, `incomplete_response`, or `gate:<reason>`. The warm request goes through the Hermes `llm_request` and `llm_execution` middleware, as a main request does.
 - `cached_tokens` is `None` when the server does not report it. Then the cache reuse is unknown.
 - An accepted or refused fallback reply also reports `fallback_output_tokens`, `fallback_requested_max_tokens`, `fallback_body_tokens`, `fallback_attempts`, and `fallback_end_marker`. The output count is `None` when it is unavailable or invalid. The body count is an estimate. The marker code is `present`, `missing`, `not_last`, `duplicate`, or `empty`; it contains no reply text or random marker. The fields describe the final reply checked by the plugin; `fallback_attempts` counts plugin calls, not server requests. A retry that succeeds keeps its own counts and marker status. The requested limit does not prove that Hermes sent it or that the server applied it. A `path=fallback` log line reports an accepted candidate; host telemetry must confirm that the history was committed.
+- The log line ends with `quality_warnings=` (a list, or `None`) and `refusal_detail=` (a JSON object, or `{}`). `quality_warnings` lists advisory handoff warnings: `goal_placeholder`, `current_state_placeholder`, `next_step_placeholder`, `user_instructions_unquoted`, or `next_step_overlaps_completed`. They never reject a reply. `refusal_detail` holds the safe structural detail of the warm refusal: `stage`, `subcode`, field names, row indexes, and counts. Neither field contains message text, URLs, or request values.
 
 Capture refusal codes identify the failed check: `request_not_mapping` means that the request is not a mapping; `request_options_unsupported` means that extra headers, query options, or `extra_body` cannot be kept; `request_not_json` means that a body value cannot be sent as JSON (including NaN and infinity). `settings_unsupported` still applies to unsupported model settings. These codes contain no request values.
 
-History refusal codes identify the failed stage: `history_changed:capture_ahead` means that the capture has more rows than the live history; `history_changed:reply_missing` means that the captured reply is absent; `history_changed:digest` means that a captured row differs; `history_changed:reply` means that the next row does not match the reply; `history_changed:tool_extra` or `history_changed:tool_count` means that tool results do not match the captured calls; `history_changed:trailing` means that later rows include a role other than user. These codes contain no message text or tool IDs. A shorter live history uses the fallback; the plugin cannot reuse unmatched future rows.
+History refusal codes identify the failed stage: `history_changed:capture_ahead` means that the capture has more rows than the live history; `history_changed:reply_missing` means that the captured reply is absent; `history_changed:digest` means that a captured row differs; `history_changed:reply` means that the next row does not match the reply; `history_changed:tool_extra` or `history_changed:tool_count` means that tool results do not match the captured calls; `history_changed:trailing` means that later rows include a role other than user. These codes contain no message text or tool IDs. A shorter live history uses the fallback; the plugin cannot reuse unmatched future rows. For Responses and Anthropic Messages, `source_transform_unsupported` and `history_changed` refusals also give their structural subcode in `refusal_detail`.
 
 The engine status (`get_status()`) has the same values in `warm_last`. After a new attempt starts, an older worker cannot replace this status or write a final metadata line. The log never contains message text, request bodies, or keys.
 
@@ -353,7 +415,7 @@ The plugin was faster than both other engines in 10 of 10 cases. hermes-lcm and 
 - Responses warm requests are streamed; Chat Completions and Messages warm requests are not streamed. No warm request is retried. Its time limit is `timeout_s` (default 300 seconds). The fallback has one shared `timeout_s` deadline for at most two plugin calls (three after an end-marker failure); the host can keep an in-flight call running beyond that deadline. Native formats have additional limits in [Provider support](docs/provider-support.md).
 - On Chat Completions routes, per-request `extra_headers` supports only one `x-opencode-session` header, with a non-empty plain ASCII string value, no control characters, and no leading or trailing space. Other headers, duplicate names with different case, non-empty `extra_query`, or an invalid `extra_body` use the fallback (`request_options_unsupported`). A JSON `extra_body.extra_headers` field cannot be combined with the session header. A request with `n` above 1, a forced `tool_choice`, `response_format`, or audio settings uses the fallback (`settings_unsupported`).
 - After `/compress`, Hermes builds the system prompt again from its configuration. A system message that a host gave in code is not kept. This is Hermes behavior, and it is the same for the built-in compressor.
-- Each new agent writes this Hermes warning to the log: `Context engine 'warm_compaction' loaded but no engine instance found`. Hermes first tries its context engine loader, which cannot make this engine. Then Hermes uses the engine of the enabled plugin. The warning has no effect.
+- Upstream wrote this Hermes warning to the log for each new agent: `Context engine 'warm_compaction' loaded but no engine instance found`. Hermes first tries its context engine loader, which cannot make this engine, and then uses the engine of the enabled plugin. The warning had no effect. In this fork `register(ctx)` and the API check are in `warm_compaction/entry.py`, and `__init__.py` only imports them; the context engine loader no longer finds the folder, so the warning no longer appears.
 
 ## Rollback
 
@@ -390,6 +452,10 @@ Run the unit tests from the repository root:
 python -m unittest discover -s tests -p "test_wc_*.py"
 ```
 
+The `tests/test_wc_fork_*.py` files cover the fork's additions. They run with the same command and the stand-ins in `tests/wc_hermes_stub.py`, with no Hermes install. Tests that need a real Hermes Agent checkout skip when no importable checkout is found; set `HERMES_SOURCE` (or `HERMES_WORKSPACE`) to a Hermes source directory with its dependencies to run them.
+
+Development of this fork was done with moonshotai/kimi-k3.1-pro, moonshotai/kimi-k3.2-flash, and deepseek/deepseek-v4.1-flash-1214.
+
 Run the integration check on a clean Hermes checkout with the Python of the Hermes virtual environment:
 
 ```bash
@@ -406,4 +472,6 @@ Bug reports, server results, and pull requests are welcome. Each author can have
 
 ## License and credit
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). A copy, a port, or a derivative work of this code must keep the NOTICE file. If you use this design in Hermes Agent or in a different project, please credit Elevatormusic and link to this repository.
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). A copy, a port, or a derivative work of this code must keep the NOTICE file. If you use this design in Hermes Agent or in a different project, please credit Elevatormusic and link to the upstream repository, [Elevatormusic/hermes-warm-compaction](https://github.com/Elevatormusic/hermes-warm-compaction).
+
+This fork keeps the upstream NOTICE and license. Development of this fork was done with **moonshotai/kimi-k3.1-pro, moonshotai/kimi-k3.2-flash, and deepseek/deepseek-v4.1-flash-1214**.

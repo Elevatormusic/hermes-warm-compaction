@@ -22,7 +22,9 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("capture_last", "earlier_rewrite", "later_rewrite", "unknown_order", "fork_prompt_prefixes")
 WORKER_TIMEOUT = 60
-SOURCE_MARKERS = ("hermes_cli/plugins.py", "hermes_cli/middleware.py", "agent/context_engine.py", "run_agent.py")
+SOURCE_MARKERS = ("hermes_cli/plugins.py", "hermes_cli/middleware.py", "run_agent.py")
+# Hermes main moved the engine contract from agent/context_engine.py to the agent/context_engine package.
+ENGINE_MARKERS = ("agent/context_engine.py", "agent/context_engine/__init__.py")
 
 
 def plugin_hashes() -> dict[str, str]:
@@ -42,7 +44,8 @@ def source_state(source: Path) -> dict:
         raise ValueError("invalid_commit")
     if git("status", "--porcelain", "--untracked-files=all"):
         raise ValueError("dirty_hermes_source")
-    if not all((source / name).is_file() for name in SOURCE_MARKERS):
+    if not all((source / name).is_file() for name in SOURCE_MARKERS) or not any(
+            (source / name).is_file() for name in ENGINE_MARKERS):
         raise ValueError("invalid_hermes_source")
     return {"commit": commit, "clean": True}
 

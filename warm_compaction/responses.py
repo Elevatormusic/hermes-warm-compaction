@@ -20,11 +20,23 @@ _SETTINGS = {"model", "instructions", "input", "store", "tools", "tool_choice", 
              "max_output_tokens", "temperature"}
 
 
+_ROLES = frozenset({"user", "assistant", "tool", "system", "developer"})
+
+
+def _src_refuse(subcode: str, **ctx: Any) -> None:
+    raise WarmRefusal("source_transform_unsupported", detail={"subcode": subcode, **ctx})
+
+
+def _role_label(value: Any) -> str:
+    """Allowlisted role label only; never echo an arbitrary stored role string."""
+    return value if isinstance(value, str) and value in _ROLES else "other"
+
+
 def _safe_text(text: str, base_url: Any) -> None:
     if is_codex_backend(base_url):
         visible = "".join(char for char in text if unicodedata.category(char) != "Cf")
         if re.search(r"<\|(start|end|channel|message|constrain|return|call)\|>", visible):
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("harmony_token")
 
 
 def _safe_tree(value: Any, base_url: Any) -> None:
@@ -55,18 +67,18 @@ def _text(content: Any) -> str:
         and isinstance(part.get("text"), str) and set(part) <= {"type", "text"} for part in content
     ):
         return "".join(part["text"] for part in content)
-    raise WarmRefusal("source_transform_unsupported")
+    _src_refuse("non_text_content")
 
 
 def _call_id(raw: Any) -> str:
     """Read the stored call ID. Refuse IDs that need a generated replacement."""
     if not isinstance(raw, str) or not raw.strip():
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("call_id_empty_or_type")
     value = raw.strip().split("|", 1)[0]
     if value.startswith("fc_"):
         value = "call_" + value[3:]
     if not value or len(value) > 64:
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("call_id_length", value_len=len(value))
     return value
 
 
@@ -76,13 +88,13 @@ def _arguments(value: Any) -> str:
         try:
             parsed = json.loads(value)
         except (TypeError, ValueError) as error:
-            raise WarmRefusal("source_transform_unsupported") from error
+            raise WarmRefusal("source_transform_unsupported", detail={"subcode": "args_not_json"}) from error
     else:
         parsed = value
     try:
         return json.dumps(parsed, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as error:
-        raise WarmRefusal("source_transform_unsupported") from error
+        raise WarmRefusal("source_transform_unsupported", detail={"subcode": "args_not_serializable"}) from error
 
 
 def _message(row: dict, content: str, typed: bool) -> dict:
@@ -115,34 +127,34 @@ def _replay_reasoning(row: dict, base_url: Any, model: Any, seen: set, require_p
     """Replay verified reasoning bytes. Native compaction checkpoints remain unsupported."""
     raw_items = row.get("codex_reasoning_items") or []
     if not isinstance(raw_items, list):
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("reasoning_items_not_list")
     items = []
     for raw in raw_items:
         if not isinstance(raw, dict) or raw.get("type") != "reasoning":
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("reasoning_item_shape")
         encrypted = raw.get("encrypted_content")
         if not isinstance(encrypted, str) or not encrypted:
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("reasoning_encrypted_missing")
         stamp = raw.get("_issuer_kind")
         if require_provenance and (not isinstance(stamp, str) or not isinstance(raw.get("_issuer_model"), str)):
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("reasoning_provenance")
         if isinstance(stamp, str) and stamp.startswith("other:"):
             stamp = _issuer(stamp[6:])
         if stamp is not None and stamp != _issuer(base_url):
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("reasoning_issuer")
         if raw.get("_issuer_model") is not None and raw["_issuer_model"] != model:
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("reasoning_model")
         item_id = raw.get("id")
         if item_id:
             if not isinstance(item_id, str) or item_id in seen:
-                raise WarmRefusal("source_transform_unsupported")
+                _src_refuse("reasoning_id_dup")
             seen.add(item_id)
         summary = raw.get("summary") or []
         if not isinstance(summary, list) or any(
             not isinstance(part, dict) or part.get("type") != "summary_text"
             or not isinstance(part.get("text"), str) or set(part) - {"type", "text"} for part in summary
         ):
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("reasoning_summary_shape")
         for part in summary:
             _safe_text(part["text"], base_url)
         items.append({"type": "reasoning", "encrypted_content": encrypted, "summary": copy.deepcopy(summary)})
@@ -154,25 +166,25 @@ def _replay_messages(row: dict, content: str, base_url: Any) -> list:
     if not replay:
         return []
     if not isinstance(replay, list):
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("replay_messages_not_list")
     items, final_text = [], []
     linked = bool(row.get("codex_reasoning_items") or row.get("codex_reasoning_trimmed"))
     host = urlsplit(str(base_url or "")).hostname or ""
     copilot = host == "githubcopilot.com" or host.endswith(".githubcopilot.com")
     for raw in replay:
         if not isinstance(raw, dict) or raw.get("type") != "message" or raw.get("role") != "assistant":
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("replay_message_shape")
         parts = raw.get("content")
         if not isinstance(parts, list) or not parts or any(
             not isinstance(part, dict) or part.get("type") != "output_text" or not isinstance(part.get("text"), str)
             for part in parts
         ):
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("replay_content_shape")
         text = "".join(part["text"] for part in parts)
         item = {"type": "message", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": part["text"]} for part in parts]}
         if raw.get("status") not in (None, "completed") or raw.get("phase") not in (None, *_PHASES):
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("replay_status_or_phase")
         if raw.get("phase"):
             item["phase"] = raw["phase"]
         if raw.get("phase") != "commentary":
@@ -182,79 +194,176 @@ def _replay_messages(row: dict, content: str, base_url: Any) -> list:
             if not is_codex_backend(base_url) or item_id.strip().startswith("msg"):
                 item["id"] = item_id.strip()
         items.append(item)
-    if "\n".join(final_text).strip() != content:
-        raise WarmRefusal("source_transform_unsupported")
+    joined = "\n".join(final_text).strip()
+    if joined != content:
+        _src_refuse("replay_text_mismatch", content_len=len(content), replay_text_len=len(joined))
     return items
 
 
 def wire_rows(rows: list, base_url: Any = None, *, used_ids: set | None = None, model: Any = None,
               used_reasoning_ids: set | None = None, require_provenance: bool = False) -> list:
-    """Render text, verified native replay, and matched function-tool rows."""
+    """Render text, verified native replay, and matched function-tool rows.
+
+    Per-row refusals carry hist_index (index in rows) and an allowlisted row_role in detail.
+    """
     typed = is_codex_backend(base_url)
     used = set(used_ids or ())
     pending: set[str] = set()
+    pending_since: dict[str, int] = {}
     seen_reasoning: set[str] = set(used_reasoning_ids or ())
     output = []
-    for row in rows:
-        if not isinstance(row, dict) or any(row.get(key) for key in _OPAQUE_FIELDS):
-            raise WarmRefusal("source_transform_unsupported")
-        role = row.get("role")
-        if role not in {"user", "assistant", "tool"}:
-            raise WarmRefusal("source_transform_unsupported")
-        content = _text(api_content(row))
-        _safe_text(content, base_url)
-        # Hermes removes outer whitespace from scalar user and assistant content.
-        if role in {"user", "assistant"} and isinstance(api_content(row), str):
-            content = content.strip()
-        if role == "tool":
-            call_id = _call_id(row.get("tool_call_id"))
-            if call_id not in pending:
-                raise WarmRefusal("source_transform_unsupported")
-            pending.remove(call_id)
-            output.append({"type": "function_call_output", "call_id": call_id, "output": content})
-            continue
-        calls = row.get("tool_calls") or []
-        if role == "user" and (calls or row.get("codex_message_items")):
-            raise WarmRefusal("source_transform_unsupported")
-        reasoning = _replay_reasoning(row, base_url, model, seen_reasoning, require_provenance
-                                      ) if role == "assistant" else []
-        output.extend(reasoning)
-        replay = _replay_messages(row, content, base_url) if role == "assistant" else []
-        if replay:
-            output.extend(replay)
-        elif content or role == "user":
-            output.append(_message(row, content, typed or isinstance(api_content(row), list)))
-        elif reasoning and not calls:
-            output.append(_message(row, " ", typed))
-        if not isinstance(calls, list):
-            raise WarmRefusal("source_transform_unsupported")
-        for call in calls:
-            if not isinstance(call, dict) or call.get("type", "function") != "function":
-                raise WarmRefusal("source_transform_unsupported")
-            function = call.get("function")
-            if not isinstance(function, dict):
-                raise WarmRefusal("source_transform_unsupported")
-            name = function.get("name")
-            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-                raise WarmRefusal("source_transform_unsupported")
-            call_id = _call_id(call.get("call_id") or call.get("id"))
-            if call_id in used:
-                raise WarmRefusal("source_transform_unsupported")
-            used.add(call_id)
-            pending.add(call_id)
-            arguments = _arguments(function.get("arguments", "{}"))
-            _safe_text(arguments, base_url)
-            output.append({"type": "function_call", "call_id": call_id, "name": name,
-                           "arguments": arguments})
+    for row_idx, row in enumerate(rows):
+        try:
+            if not isinstance(row, dict) or any(row.get(key) for key in _OPAQUE_FIELDS):
+                _src_refuse("row_not_dict" if not isinstance(row, dict) else "opaque_reasoning_details")
+            role = row.get("role")
+            if role not in {"user", "assistant", "tool"}:
+                _src_refuse("unsupported_role")
+            content = _text(api_content(row))
+            _safe_text(content, base_url)
+            # Hermes removes outer whitespace from scalar user and assistant content.
+            if role in {"user", "assistant"} and isinstance(api_content(row), str):
+                content = content.strip()
+            if role == "tool":
+                call_id = _call_id(row.get("tool_call_id"))
+                if call_id not in pending:
+                    _src_refuse("orphan_tool_result")
+                pending.remove(call_id)
+                output.append({"type": "function_call_output", "call_id": call_id, "output": content})
+                continue
+            calls = row.get("tool_calls") or []
+            if role == "user" and (calls or row.get("codex_message_items")):
+                _src_refuse("user_tool_calls" if calls else "user_replay_items")
+            reasoning = _replay_reasoning(row, base_url, model, seen_reasoning, require_provenance
+                                          ) if role == "assistant" else []
+            output.extend(reasoning)
+            replay = _replay_messages(row, content, base_url) if role == "assistant" else []
+            if replay:
+                output.extend(replay)
+            elif content or role == "user":
+                output.append(_message(row, content, typed or isinstance(api_content(row), list)))
+            elif reasoning and not calls:
+                output.append(_message(row, " ", typed))
+            if not isinstance(calls, list):
+                _src_refuse("tool_calls_not_list")
+            for call in calls:
+                if not isinstance(call, dict) or call.get("type", "function") != "function":
+                    _src_refuse("tool_call_not_dict" if not isinstance(call, dict) else "tool_call_type")
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    _src_refuse("tool_function_shape")
+                name = function.get("name")
+                if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                    _src_refuse("tool_name_invalid")
+                call_id = _call_id(call.get("call_id") or call.get("id"))
+                if call_id in used:
+                    _src_refuse("duplicate_call_id")
+                used.add(call_id)
+                pending.add(call_id)
+                pending_since[call_id] = row_idx
+                arguments = _arguments(function.get("arguments", "{}"))
+                _safe_text(arguments, base_url)
+                output.append({"type": "function_call", "call_id": call_id, "name": name,
+                               "arguments": arguments})
+        except WarmRefusal as exc:
+            if exc.code == "source_transform_unsupported":
+                exc.detail.setdefault("hist_index", row_idx)
+                exc.detail.setdefault(
+                    "row_role", _role_label(row.get("role") if isinstance(row, dict) else None))
+            raise
     if pending:
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("pending_tool_at_end", pending_count=len(pending),
+                    hist_index=min(pending_since.values()),
+                    hist_count=len(rows) if isinstance(rows, list) else None)
     return output
+
+
+_INPUT_ITEM_TYPES = frozenset({"message", "function_call", "function_call_output", "reasoning"})
+_DIFF_FIELD_ALLOWLIST = ("type", "role", "content", "call_id", "name", "arguments", "output", "phase", "status", "id",
+                         "summary", "encrypted_content")
+_MISSING = object()
+
+
+def _item_type_label(item: Any) -> str:
+    if not isinstance(item, dict):
+        return "non_dict"
+    kind = item.get("type")
+    return kind if isinstance(kind, str) and kind in _INPUT_ITEM_TYPES else "other"
+
+
+def _item_value_len(item: dict, key: str) -> int | None:
+    value = item.get(key, _MISSING)
+    if value is _MISSING:
+        return None
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(len(part["text"]) for part in value
+                   if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return None
+
+
+def _leading_ws_only(got_item: dict, want_item: dict) -> bool:
+    for key in ("output", "content"):
+        sent, stored = got_item.get(key), want_item.get(key)
+        if isinstance(sent, str) and isinstance(stored, str) and sent != stored:
+            return sent == stored.strip()
+    return False
+
+
+def _input_compare_detail(got: Any, want: list, hist_count: int) -> dict[str, Any]:
+    """Bounded summary of the first differing input item; never includes item payloads."""
+    got_items = got if isinstance(got, list) else []
+    first_diff = 0
+    limit = min(len(got_items), len(want))
+    while first_diff < limit and got_items[first_diff] == want[first_diff]:
+        first_diff += 1
+    detail: dict[str, Any] = {
+        "stage": "input_compare",
+        "subcode": "input_items_differ",
+        "hist_count": hist_count,
+        "input_count": len(got_items) if isinstance(got, list) else 0,
+        "want_count": len(want),
+        "input_count_diff": (len(got_items) != len(want)) if isinstance(got, list) else True,
+        "first_diff_index": first_diff,
+    }
+    if not isinstance(got, list) or first_diff >= len(got_items):
+        detail["got_exhausted"] = True
+    if first_diff >= len(want):
+        detail["want_exhausted"] = True
+    if first_diff >= len(got_items) or first_diff >= len(want):
+        return detail
+    got_item, want_item = got_items[first_diff], want[first_diff]
+    detail["got_item_type"] = _item_type_label(got_item)
+    detail["want_item_type"] = _item_type_label(want_item)
+    if isinstance(got_item, dict) and isinstance(want_item, dict):
+        differing = {
+            key for key in (set(got_item) | set(want_item))
+            if got_item.get(key, _MISSING) != want_item.get(key, _MISSING)
+        }
+        allow = set(_DIFF_FIELD_ALLOWLIST)
+        detail["diff_fields"] = [key for key in _DIFF_FIELD_ALLOWLIST if key in differing]
+        detail["other_diff_count"] = len(differing - allow)
+        detail["leading_ws_only"] = _leading_ws_only(got_item, want_item)
+        for key, out_key in (("content", "content_len"), ("output", "output_len")):
+            got_len = _item_value_len(got_item, key)
+            want_len = _item_value_len(want_item, key)
+            if got_len is not None:
+                detail[out_key + "_got"] = got_len
+            if want_len is not None:
+                detail[out_key + "_want"] = want_len
+    return detail
 
 
 def check_source(body: dict[str, Any], history: list, base_url: Any = None, native_type: Any = None) -> None:
     """Require that the captured input is the supported form of the stored history."""
     check_settings(body, base_url)
-    want = wire_rows(history, base_url, model=body.get("model"))
+    try:
+        want = wire_rows(history, base_url, model=body.get("model"))
+    except WarmRefusal as exc:
+        if exc.code == "source_transform_unsupported":
+            exc.detail["stage"] = "project_rows"
+        raise
     got = body.get("input")
     # The Responses API treats an input item that has a role and no "type" as a message.
     # Hermes omits that default, so normalise it before the comparison.
@@ -262,7 +371,7 @@ def check_source(body: dict[str, Any], history: list, base_url: Any = None, nati
         got = [({**item, "type": "message"} if isinstance(item, dict) and "type" not in item and "role" in item
                 else item) for item in got]
     if got != want:
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse(**_input_compare_detail(got, want, len(history) if isinstance(history, list) else 0))
 
 
 def check_settings(body: dict[str, Any], base_url: Any = None) -> None:
@@ -274,22 +383,28 @@ def check_settings(body: dict[str, Any], base_url: Any = None) -> None:
     for field in ("model", "instructions"):
         value = body.get(field)
         if not isinstance(value, str) or not value or value != value.strip():
-            raise WarmRefusal("source_transform_unsupported")
-    _safe_text(body["instructions"], base_url)
+            _src_refuse("scalar_shape", stage="settings", field=field)
+    try:
+        _safe_text(body["instructions"], base_url)
+    except WarmRefusal as exc:
+        if exc.code == "source_transform_unsupported":
+            exc.detail.setdefault("stage", "settings")
+            exc.detail.setdefault("field", "instructions")
+        raise
     for field, kind in (("reasoning", dict), ("include", list)):
         if field in body and not isinstance(body[field], kind):
-            raise WarmRefusal("source_transform_unsupported")
+            _src_refuse("field_type", stage="settings", field=field)
     if "service_tier" in body and (not isinstance(body["service_tier"], str) or not body["service_tier"]
                                    or body["service_tier"] != body["service_tier"].strip()):
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("scalar_shape", stage="settings", field="service_tier")
     if "max_output_tokens" in body and (type(body["max_output_tokens"]) is not int or body["max_output_tokens"] <= 0):
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("field_type", stage="settings", field="max_output_tokens")
     if "temperature" in body and type(body["temperature"]) is not float:
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("field_type", stage="settings", field="temperature")
     if "prompt_cache_key" in body and (not isinstance(body["prompt_cache_key"], str) or not body["prompt_cache_key"]
                                        or body["prompt_cache_key"] != body["prompt_cache_key"].strip()
                                        or len(body["prompt_cache_key"]) > 64):
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("scalar_shape", stage="settings", field="prompt_cache_key")
     if body.get("store") is not False or body.get("tool_choice") not in (None, "auto", "none"):
         raise WarmRefusal("settings_unsupported")
     if any(body.get(key) is not None for key in _STATE_FIELDS):
@@ -301,16 +416,22 @@ def check_settings(body: dict[str, Any], base_url: Any = None) -> None:
     if not isinstance(tools, list) or any(not isinstance(tool, dict) or tool.get("type") != "function"
                                          for tool in tools):
         raise WarmRefusal("settings_unsupported")
-    for tool in tools:
+    for tool_index, tool in enumerate(tools):
         if (set(tool) != {"type", "name", "description", "strict", "parameters"}
                 or not isinstance(tool.get("name"), str) or not tool["name"]
                 or tool["name"] != tool["name"].strip() or not isinstance(tool.get("description"), str)
                 or type(tool.get("strict")) is not bool or not isinstance(tool.get("parameters"), dict)):
-            raise WarmRefusal("source_transform_unsupported")
-    _safe_tree(tools, base_url)
+            _src_refuse("tool_schema_shape", stage="settings", field="tools", tool_index=tool_index)
+    try:
+        _safe_tree(tools, base_url)
+    except WarmRefusal as exc:
+        if exc.code == "source_transform_unsupported":
+            exc.detail.setdefault("stage", "settings")
+            exc.detail.setdefault("field", "tools")
+        raise
     if is_codex_backend(base_url) and body.get("prompt_cache_retention") is not None:
         # Hermes drops this value after execution middleware. It is not a wire capture.
-        raise WarmRefusal("source_transform_unsupported")
+        _src_refuse("field_value", stage="settings", field="prompt_cache_retention")
 
 
 def reply_reserve(body: dict, context_length: int = 0) -> int:
@@ -338,13 +459,27 @@ def build_request(capture: dict[str, Any], messages: list, route: tuple, context
     used_ids = {item["call_id"] for item in body["input"] if item.get("type") == "function_call"}
     reasoning_ids = {item.get("id") for row in messages[:count] for item in (row.get("codex_reasoning_items") or [])
                      if item.get("id")}
-    added = wire_rows([*new_rows, *trailing], route[1], used_ids=used_ids, model=body.get("model"),
-                      used_reasoning_ids=reasoning_ids, require_provenance=True)
+    appended_rows = [*new_rows, *trailing]
+    try:
+        added = wire_rows(appended_rows, route[1], used_ids=used_ids, model=body.get("model"),
+                          used_reasoning_ids=reasoning_ids, require_provenance=True)
+    except WarmRefusal as exc:
+        if exc.code == "source_transform_unsupported":
+            exc.detail["stage"] = "build_append"
+            if "hist_index" in exc.detail:
+                exc.detail["append_index"] = exc.detail.pop("hist_index")
+        raise
     added.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": instruction}]})
     request = copy.deepcopy(body)
     request["input"] = [*request["input"], *added]
     request["stream"] = True
-    _safe_text(instruction, route[1])
+    try:
+        _safe_text(instruction, route[1])
+    except WarmRefusal as exc:
+        if exc.code == "source_transform_unsupported":
+            exc.detail.setdefault("stage", "build_append")
+            exc.detail.setdefault("field", "instruction")
+        raise
     if not is_codex_backend(route[1]):
         limit = body.get("max_output_tokens")
         request["max_output_tokens"] = (

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import abc
 import copy
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 SUMMARY_PREFIX = "[HERMES PREFIX] Earlier turns were compacted."
 END_MARKER = "--- END OF CONTEXT SUMMARY - stand-in marker ---"
+ARCHIVE_POINTER_SEP = " — full result: "
 
 
 class StubContextEngine(abc.ABC):
@@ -88,6 +90,39 @@ def sanitize_memory_context(text):
     return text.strip()
 
 
+def summarize_tool_result(tool_name, tool_args, tool_content, disposition=None):
+    """One-line stand-in for Hermes's agent.context_compressor._summarize_tool_result."""
+    text = tool_content if isinstance(tool_content, str) else ""
+    match = re.search(r'"exit_code"\s*:\s*(-?\d+)', text)
+    if tool_name == "terminal" and match:
+        return f"[terminal] ran `{' '.join(str(tool_args).split())[:80]}` -> exit {match.group(1)}"
+    return f"[{tool_name}] ({len(text):,} chars result)"
+
+
+def has_archive_pointer(content):
+    """Stand-in for tools.results.has_archive_pointer: a short stub that names its archive."""
+    return isinstance(content, str) and len(content) < 2_000 and ARCHIVE_POINTER_SEP in content
+
+
+def archive_pruned_originals(messages, pruned, session_id):
+    """Stand-in for tools.results.archive_pruned_originals: point each changed stub at a stand-in archive."""
+    rows, written = list(pruned), []
+    for index, (original, replacement) in enumerate(zip(messages, pruned)):
+        if (not isinstance(original, dict) or original.get("role") != "tool"
+                or not isinstance(replacement, dict) or replacement.get("content") == original.get("content")):
+            continue
+        content = replacement.get("content")
+        if isinstance(content, str) and not has_archive_pointer(content):
+            path = f"~/.hermes/cache/pruned/{session_id or 'session'}_{index}.txt"
+            rows[index] = {**replacement, "content": content + ARCHIVE_POINTER_SEP + path}
+            written.append(path)
+    return rows, written, 0
+
+
+def discard_archives(paths):
+    return None
+
+
 def _module(name, **values):
     module = ModuleType(name)
     module.__dict__.update(values)
@@ -100,7 +135,7 @@ CONTEXT_ENGINE = _module("agent.context_engine", ContextEngine=StubContextEngine
 CONTEXT_COMPRESSOR = _module(
     "agent.context_compressor", SUMMARY_PREFIX=SUMMARY_PREFIX, _HISTORICAL_SUMMARY_PREFIXES=("[OLD PREFIX]",),
     _SUMMARY_END_MARKER=END_MARKER, _DB_PERSISTED_MARKER="_db_persisted",
-    resolve_model_threshold=resolve_model_threshold)
+    resolve_model_threshold=resolve_model_threshold, _summarize_tool_result=summarize_tool_result)
 AGENT.context_engine = CONTEXT_ENGINE
 AGENT.context_compressor = CONTEXT_COMPRESSOR
 # The sources of the default headers of the Hermes OpenAI client, in the order of agent.agent_init: a host
@@ -188,11 +223,16 @@ CONFIG_PROVIDERS = _module("hermes_cli.config_providers",
 HERMES_CLI.config_providers = CONFIG_PROVIDERS
 HERMES_CLI.plugins = PLUGINS
 HERMES_CLI.middleware = MIDDLEWARE
+TOOLS = _module("tools")
+RESULTS = _module("tools.results", has_archive_pointer=has_archive_pointer,
+                  archive_pruned_originals=archive_pruned_originals, discard_archives=discard_archives)
+TOOLS.results = RESULTS
 MODULES = {
     "agent": AGENT, "agent.context_engine": CONTEXT_ENGINE, "agent.context_compressor": CONTEXT_COMPRESSOR,
     "hermes_cli": HERMES_CLI, "hermes_cli.plugins": PLUGINS, "hermes_cli.middleware": MIDDLEWARE,
     "agent.agent_init": AGENT_INIT, "agent.auxiliary_client": AUXILIARY_CLIENT, "providers": PROVIDERS,
     "hermes_cli.config_providers": CONFIG_PROVIDERS, "agent.ssl_verify": SSL_VERIFY,
+    "tools": TOOLS, "tools.results": RESULTS,
 }
 
 
